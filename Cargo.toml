@@ -1,0 +1,39 @@
+[package]
+name = "rdf"
+version = "0.1.0-alpha.14"
+edition = "2024"
+description = "An offline PDF reader and editor"
+
+[dependencies]
+anyhow = "1.0"
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "glow", "persistence", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+flate2 = "1.1"
+getrandom = "0.4"
+lopdf = { version = "0.45", default-features = false }
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_7763", "thread_safe", "image_025"] }
+rfd = "0.16"
+subsetter = { version = "0.2.6", default-features = false }
+tempfile = "3"
+ttf-parser = "0.25"
+unicode-segmentation = "1"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.61.3", features = ["Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_WinRT"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_Storage_Xps", "Win32_System_SystemInformation", "Win32_UI_Controls_Dialogs"] }
+
+[build-dependencies]
+epaint_default_fonts = "0.33.3"
+flate2 = "1.1"
+
+[dev-dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts"] }
+
+# Keep unwinding and every desktop feature, then remove unused code at link time.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

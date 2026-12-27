@@ -1,0 +1,3 @@
+tests/fixtures/*.pdf binary
+src/search.ttf binary
+scripts/*.sh text eol=lf
