@@ -2,7 +2,7 @@
 
 用 Rust 開發的離線 PDF 閱讀與編輯器。預覽版主要支援 Windows 64 位元。
 
-到 [GitHub Releases](https://github.com/potato-clarist-lab/RDF/releases) 下載 ZIP，解壓後執行 `RDF.exe`。請讓 `pdfium.dll` 留在執行檔旁。
+到 [GitHub Releases](https://github.com/Potato-ClariST/RDF/releases) 下載 ZIP，解壓後執行 `RDF.exe`。請讓 `pdfium.dll` 留在執行檔旁。
 
 在右上角的「外觀」選單可選擇跟隨系統、淺色或深色。RDF 會記住選擇，PDF 頁面及縮圖維持文件原色。
 
@@ -71,15 +71,15 @@ Windows 本機 OCR 驗證另需兩種 OCR 語言、微軟正黑體、Segoe UI、
 
 在 Windows 桌面使用 PowerShell 7，可執行 `python scripts/verify_windows_ocr.py --package "解壓縮資料夾\RDF.exe"`。這個測試會透過 Windows 輔助功能操作發行版，檢查單頁辨識、傾斜掃描件的小字與金額、切換語言、復原、重做與整份文件辨識，再用獨立工具核對儲存後的文字及原圖。測試只處理暫存資料夾中的合成文件。
 
-[Windows 畫面與操作驗證](https://github.com/potato-clarist-lab/RDF/blob/v0.1.0-alpha.14/docs/visual-validation.md) · [效能與檔案大小測試](https://github.com/potato-clarist-lab/RDF/blob/v0.1.0-alpha.14/docs/performance.md)
+[Windows 畫面與操作驗證](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.14/docs/visual-validation.md) · [效能與檔案大小測試](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.14/docs/performance.md)
 
 ## GitHub Actions
 
-| 工作 | 內容 | 組織自架 runner 標籤 |
+| 工作 | 內容 | GitHub-hosted runner |
 | --- | --- | --- |
-| Linux / light | 用 Git 檢查 diff 的空白錯誤及合併衝突標記 | `[self-hosted, Linux, ARM64, light]` |
-| Linux / heavy | Rustfmt、Clippy、PDF 開啟與存檔回讀測試、release build | `[self-hosted, Linux, ARM64, heavy]` |
+| Linux (x64) | Git 空白與衝突檢查、Rustfmt、Clippy、PDF 測試、release build | `ubuntu-latest` |
+| Windows (x64) | Clippy 及 Windows 測試套件（含 Windows 相關模組） | `windows-2025` |
 
-CI 使用 `potato-clarist-lab` 分享給 RDF 的 Linux ARM64 runner。外部 fork 的 PR 跳過這兩個工作。Light 使用現有的 Git。Heavy 需要 Rustup、Python 3.11 或更新版本、C 編譯工具、Git，以及 HTTPS 存取 Rust、GitHub 和 crates.io。
+CI 使用 GitHub-hosted runner，於 `main` 推送及所有 Pull Request（包含外部 fork）自動執行。
 
 `v*` tag 使用 GitHub-hosted Windows runner 編譯及打包 Windows x64 版本，並發佈 GitHub Release。tag 需要與 Cargo package 版本一致。預發行 tag 會發佈為 prerelease，並附上 ZIP 和 SHA-256 檔案。
