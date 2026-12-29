@@ -18,6 +18,25 @@ PACKAGES = {
 }
 
 
+def notices(tar, url):
+    sections = [
+        f"PDFium chromium/{VERSION} | {url.rsplit('/', 1)[1]}",
+        url,
+        "This software is based in part on the work of the Independent JPEG Group.",
+        "Portions of this software are based in part on the work of the FreeType Project (www.freetype.org). All rights reserved.",
+    ]
+    for member in sorted(tar.getmembers(), key=lambda m: m.name):
+        if member.isfile() and "licen" in member.name.lower():
+            data = tar.extractfile(member).read()
+            try:
+                text = data.decode("utf8")
+            except UnicodeDecodeError:
+                text = data.decode("latin1")  # FreeType 7763 notice
+            body = "\n".join(line.rstrip() for line in text.splitlines()).strip()
+            sections.extend(["", f"===== {member.name} =====", body])
+    return "\n".join(sections) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, nargs="?", default=Path(".rdf-runtime"))
@@ -38,11 +57,15 @@ def main():
         archive.seek(0)
         with tarfile.open(fileobj=archive, mode="r:gz") as tar:
             args.destination.mkdir(parents=True, exist_ok=True)
-            wanted = {binary: binary, "LICENSE": "PDFium-LICENSE.txt"}
-            for name, output in wanted.items():
-                member = next(m for m in tar.getmembers() if Path(m.name).name == name and m.isfile())
-                with tar.extractfile(member) as source, (args.destination / output).open("wb") as target:
-                    shutil.copyfileobj(source, target)
+            licenses = notices(tar, url)
+            (args.destination / "PDFium-LICENSE.txt").write_text(licenses, encoding="utf8", newline="\n")
+            if system == "Windows":
+                reviewed = Path(__file__).resolve().parents[1] / "PDFium-LICENSE.txt"
+                if reviewed.read_text("utf8") != licenses:
+                    raise SystemExit("Update the reviewed PDFium notices from the verified archive")
+            member = next(m for m in tar.getmembers() if Path(m.name).name == binary and m.isfile())
+            with tar.extractfile(member) as source, (args.destination / binary).open("wb") as target:
+                shutil.copyfileobj(source, target)
     print(f"PDFium {VERSION} installed in {args.destination}")
 
 

@@ -3,6 +3,7 @@
 use super::*;
 use crate::{job::Job, placed_text::paragraph::Line};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Options {
@@ -14,12 +15,18 @@ pub struct Options {
 }
 
 #[derive(Clone)]
+pub struct Span {
+    pub before: Range<usize>,
+    pub after: Range<usize>,
+}
+
+#[derive(Clone)]
 pub struct Change {
     pub page: i32,
     object: usize,
     pub before: String,
     pub after: String,
-    pub count: usize,
+    pub spans: Vec<Span>,
     pub selected: bool,
 }
 
@@ -35,7 +42,7 @@ impl Plan {
         self.changes
             .iter()
             .filter(|c| c.selected)
-            .map(|c| c.count)
+            .map(|c| c.spans.len())
             .sum()
     }
 }
@@ -48,7 +55,7 @@ fn edits(
     targets: &BTreeMap<usize, usize>,
     query: &str,
     replacement: &str,
-) -> Result<Option<(String, usize)>> {
+) -> Result<Option<(String, Vec<Span>)>> {
     let bytes: Vec<_> = value
         .char_indices()
         .map(|(i, _)| i)
@@ -60,7 +67,7 @@ fn edits(
         .chain([value.len()])
         .collect();
     let mut position = 0;
-    let mut count = 0;
+    let mut spans = Vec::new();
     let mut next = String::new();
     for hit in crate::page_text::matches_in(value.chars(), query) {
         let Some(&start) = indices.get(hit.anchor) else {
@@ -85,22 +92,26 @@ fn edits(
             next.len()
                 .saturating_add(replacement.len())
                 .saturating_add(a - position)
+                .saturating_add((spans.len() + 1) * size_of::<Span>())
                 <= MAX_REVIEW,
             "取代文字過長，請縮短或分批處理"
         );
         next.push_str(&value[position..a]);
+        spans.push(Span {
+            before: a..b,
+            after: next.len()..next.len() + replacement.len(),
+        });
         next.push_str(replacement);
         position = b;
-        count += 1;
     }
-    if count == 0 {
+    if spans.is_empty() {
         return Ok(None);
     }
     next.push_str(&value[position..]);
     if next.trim().is_empty() || next == value {
         return Ok(None);
     }
-    Ok(Some((next, count)))
+    Ok(Some((next, spans)))
 }
 
 const MAX_REVIEW: usize = 16 * 1024 * 1024;
@@ -174,18 +185,21 @@ impl Options {
                 if !placed_text::same_run(&actual, &before) {
                     continue;
                 }
-                if let Some((after, count)) =
+                if let Some((after, spans)) =
                     edits(&before, &indices, &targets, &term, &self.replacement)?
                 {
-                    size += before.len() + after.len() + size_of::<Change>();
+                    size += before.len()
+                        + after.len()
+                        + size_of::<Change>()
+                        + spans.len() * size_of::<Span>();
                     ensure!(size <= MAX_REVIEW, "預覽內容超過 16 MiB，請分頁處理");
-                    plan.skipped = plan.skipped.checked_sub(count).context(STALE)?;
+                    plan.skipped = plan.skipped.checked_sub(spans.len()).context(STALE)?;
                     plan.changes.push(Change {
                         page: index,
                         object,
                         before,
                         after,
-                        count,
+                        spans,
                         selected: true,
                     });
                 }
@@ -331,7 +345,9 @@ fn verify_page(
 #[test]
 fn substitutions_respect_character_boundaries_and_recorded_glyph_owners() -> Result<()> {
     let local = |s: &str, raw: &[usize], a, b, term: &str, repl: &str| {
-        edits(s, raw, &[(a, b)].into(), term, repl)
+        Ok::<_, anyhow::Error>(
+            edits(s, raw, &[(a, b)].into(), term, repl)?.map(|(value, spans)| (value, spans.len())),
+        )
     };
     assert_eq!(
         local(
@@ -352,6 +368,17 @@ fn substitutions_respect_character_boundaries_and_recorded_glyph_owners() -> Res
     assert!(local("İB", &[0, 1], 0, 0, "i", "X")?.is_none());
     assert!(local("test", &[3, 4, 5, 6], 3, 6, "test", "")?.is_none());
     assert!(local("AB", &[3, 4], 3, 9, "ab", "X")?.is_none());
+    let (value, spans) = edits(
+        "甲乙甲",
+        &[9, 10, 11],
+        &[(9, 9), (11, 11)].into(),
+        "甲",
+        "改好",
+    )?
+    .unwrap();
+    assert_eq!(value, "改好乙改好");
+    assert_eq!(spans[1].before, 6..9);
+    assert_eq!(spans[1].after, 9..15);
     Ok(())
 }
 
@@ -535,6 +562,84 @@ pub(super) fn verify_replacements(engine: &Engine) -> Result<()> {
         ),
         (8, 3, 3)
     );
-    assert_eq!(count(&open(engine, original)?, "Monday"), 8);
+    assert_eq!(count(&open(engine, original.clone())?, "Monday"), 8);
+
+    // Text can be present in the search layer but absent from the displayed page.
+    // Add two more matches alongside the four ordinary ones on the same page.
+    let guarded = tmp.path().join("ProtectedRuns.pdf");
+    let mut fixture = lopdf::Document::load(&original)?;
+    let page = fixture.get_pages()[&1];
+    let name = fixture.get_page_fonts(page)?.into_keys().next().unwrap();
+    let font = std::str::from_utf8(&name)?;
+    let mut content = fixture.get_page_content(page);
+    let extra = format!(
+        "\nq 54 200 35 32 re W n BT /{font} 16 Tf 58 204 Td (Monday clipped) Tj ET Q\n\
+         q BT /{font} 16 Tf 3 Tr 58 124 Td (Monday invisible) Tj ET Q\n"
+    );
+    content.extend_from_slice(extra.as_bytes());
+    let contents = fixture.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), content));
+    fixture.get_dictionary_mut(page)?.set("Contents", contents);
+    fixture.save(&guarded)?;
+    let mut limited = open(engine, guarded)?;
+    save(&limited, "Limited")?;
+    assert_eq!(
+        count(&limited, "Monday"),
+        10,
+        "{:?}",
+        limited.pdf.pages().get(0)?.text()?.all()
+    );
+    let partial = prepare(
+        &limited,
+        Options {
+            pages: vec![(0, 6)],
+            ..all()
+        },
+    )?;
+    assert_eq!((partial.count(), partial.skipped), (4, 2));
+    partial.apply(&mut limited, engine, &Job::default())?;
+    assert_eq!(
+        (count(&limited, "Monday"), count(&limited, "Friday")),
+        (6, 4)
+    );
+    save(&limited, "LimitedAfter")?;
+
+    if cfg!(windows) && Path::new("C:/Windows/Fonts/msjh.ttc").exists() {
+        let mut chinese = open(engine, original)?;
+        chinese.edit(
+            engine,
+            0,
+            Edit::Text {
+                position: PagePosition { x: 0.10, y: 0.73 },
+                text: "星期一到東碼頭，星期五到西碼頭。".into(),
+                style: placed_text::Style {
+                    size: 17.,
+                    bold: false,
+                    color: [14, 51, 101],
+                },
+            },
+        )?;
+        save(&chinese, "Chinese")?;
+        let correction = prepare(
+            &chinese,
+            Options {
+                pages: vec![(0, 1)],
+                query: "星期一".into(),
+                replacement: "星期五".into(),
+                within: None,
+            },
+        )?;
+        assert_eq!((correction.count(), correction.skipped), (1, 0));
+        correction.apply(&mut chinese, engine, &Job::default())?;
+        assert_eq!(
+            (count(&chinese, "星期一"), count(&chinese, "星期五")),
+            (0, 2)
+        );
+        save(&chinese, "ChineseAfter")?;
+        let file = tmp.path().join("Chinese.pdf");
+        chinese.save(&file)?;
+        assert_eq!(count(&open(engine, file)?, "星期五"), 2);
+        chinese.restore(engine, true)?;
+        assert_eq!(count(&chinese, "星期一"), 1);
+    }
     Ok(())
 }

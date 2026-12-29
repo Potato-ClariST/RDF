@@ -9,8 +9,13 @@ pub(super) const MARKUP_TOOLS: [(Markup, &str); 3] = [
 fn control(ui: &Ui, count: usize, label: &'static str, selected: bool) -> Button<'static> {
     let width =
         (ui.available_width() - ui.spacing().item_spacing.x * (count - 1) as f32) / count as f32;
+    let height = if ui.ctx().content_rect().height() < 530. {
+        26.
+    } else {
+        30.
+    };
     Button::new(label)
-        .min_size(vec2(width.floor(), 30.0))
+        .min_size(vec2(width.floor(), height))
         .selected(selected)
 }
 
@@ -26,8 +31,9 @@ impl Reader {
             .exact_width(220.0)
             .frame(surface(colors.surface, 14, colors.border))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.spacing_mut().button_padding = vec2(4.0, 5.0);
+                let compact = ctx.content_rect().height() < 625.;
+                ui.spacing_mut().item_spacing = vec2(6.0, if compact { 3. } else { 6. });
+                ui.spacing_mut().button_padding = vec2(4.0, if compact { 2. } else { 5. });
                 // Switching sections never hides a pending tool or an undo action.
                 let selected = if self.tool == PageTool::Field {
                     2
@@ -89,11 +95,7 @@ impl Reader {
             for (tool, button) in buttons {
                 let response = ui.add_enabled(!self.busy, button);
                 if let PageTool::Markup(kind) = tool {
-                    let color = match kind {
-                        Markup::Highlight => Color32::from_rgb(236, 180, 22),
-                        Markup::Underline => Color32::from_rgb(66, 136, 247),
-                        Markup::Strikeout => Color32::from_rgb(238, 79, 92),
-                    };
+                    let color = paint::rgb(self.paint.markup(kind));
                     let center = response.rect.center_bottom() - vec2(0.0, 3.0);
                     let half = vec2(12.0, 0.0);
                     ui.painter()
@@ -111,7 +113,10 @@ impl Reader {
     }
 
     fn content_tools(&mut self, ui: &mut Ui, colors: Palette) {
-        ui.label(RichText::new("文字與圖片").strong());
+        let compact = ui.ctx().content_rect().height() < 625.;
+        if !compact {
+            ui.label(RichText::new("文字與圖片").strong());
+        }
         self.tool_row(
             ui,
             [(PageTool::Text, "新增文字"), (PageTool::Object, "選取物件")],
@@ -129,6 +134,14 @@ impl Reader {
             return;
         }
         if let Some(mark) = self.selected_mark() {
+            let current = mark.color;
+            let palette = if mark.highlight || mark.note.is_some() {
+                paint::Swatches::Marker
+            } else if matches!(mark.geometry, Some(AnnotationGeometry::Ink(_))) {
+                paint::Swatches::Ink
+            } else {
+                paint::Swatches::Pen
+            };
             let (index, edit, note, movable) =
                 (mark.index, mark.editable, mark.note.clone(), mark.movable);
             ui.separator();
@@ -155,6 +168,15 @@ impl Reader {
                 ui.label("已選取標記");
             }
             if edit {
+                if let Some(color) = ui
+                    .add_enabled_ui(!self.busy, |ui| {
+                        paint::picker(ui, "標記顏色", palette, current)
+                    })
+                    .inner
+                {
+                    self.recolor(index, color);
+                }
+                ui.separator();
                 ui.horizontal(|ui| {
                     if let Some(text) = note {
                         if ui.button("編輯").clicked() {
@@ -178,8 +200,10 @@ impl Reader {
             }
             return;
         }
-        ui.add_space(4.0);
-        ui.label(RichText::new("繪圖與標記").strong());
+        if !compact {
+            ui.add_space(4.0);
+            ui.label(RichText::new("繪圖與標記").strong());
+        }
         self.tool_row(
             ui,
             [
@@ -192,6 +216,8 @@ impl Reader {
             ui,
             MARKUP_TOOLS.map(|(tool, name)| (PageTool::Markup(tool), name)),
         );
+        ui.separator();
+        self.tool_palette(ui);
         ui.add_space(2.0);
         let hint = match self.tool {
             PageTool::Object | PageTool::Crop | PageTool::Redact | PageTool::Field => return,
@@ -199,7 +225,7 @@ impl Reader {
             PageTool::Image => "點擊放置位置，再選擇圖片或簽名圖檔。",
             PageTool::Shape(_) => "在頁面拖曳以繪製圖形。按 Esc 取消。",
             PageTool::Ink => "拖曳以手寫或簽名。按 Esc 結束。",
-            PageTool::Markup(_) => "拖曳選取要標記的文字。按 Esc 取消。",
+            PageTool::Markup(_) => "拖曳選取文字可連續標記。按 Esc 結束。",
             PageTool::MoveAnnotation(_) => "點擊標記的新位置。",
             PageTool::Select if self.selection.is_some() => {
                 "選擇標記工具，或按 Ctrl+C 複製所選文字。"

@@ -15,6 +15,8 @@ pub struct TextRun {
 }
 
 pub struct AnnotationMark {
+    pub color: Option<crate::review::Rgb>,
+    pub highlight: bool,
     pub index: usize,
     pub bounds: Rect,
     pub note: Option<String>,
@@ -124,6 +126,7 @@ pub enum TextHighlight {
 }
 
 pub struct PageText {
+    pub links: Vec<crate::pdf::links::Link>,
     pub has_image: bool,
     pub size: Vec2,
     pub glyphs: Vec<Glyph>,
@@ -144,6 +147,44 @@ pub struct Selection {
 impl Selection {
     pub(crate) fn range(self) -> RangeInclusive<usize> {
         self.anchor.min(self.end)..=self.anchor.max(self.end)
+    }
+}
+
+/// Endpoints use the same glyph order as search and PDF markup. Keeping just
+/// two positions lets the page cache evict the middle of a long selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSpan {
+    pub anchor: (i32, usize),
+    pub end: (i32, usize),
+}
+
+impl TextSpan {
+    pub fn single(page: i32, selection: Selection) -> Self {
+        Self {
+            anchor: (page, selection.anchor),
+            end: (page, selection.end),
+        }
+    }
+
+    pub fn pages(self) -> RangeInclusive<i32> {
+        self.anchor.0.min(self.end.0)..=self.anchor.0.max(self.end.0)
+    }
+
+    pub fn on_page(self, page: i32, layer: &PageText) -> Option<Selection> {
+        let (start, end) = (self.anchor.min(self.end), self.anchor.max(self.end));
+        if !(start.0..=end.0).contains(&page) {
+            return None;
+        }
+        let lo = if page == start.0 { start.1 } else { 0 };
+        let hi = if page == end.0 { end.1 } else { usize::MAX };
+        let slice = layer
+            .glyphs
+            .get(lo..=hi.min(layer.glyphs.len().checked_sub(1)?))?;
+        let visible = |g: &Glyph| g.bounds.is_some();
+        Some(Selection {
+            anchor: lo + slice.iter().position(visible)?,
+            end: lo + slice.iter().rposition(visible)?,
+        })
     }
 }
 

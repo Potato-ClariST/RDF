@@ -1,4 +1,5 @@
 //! Place editable text and preserve Unicode extraction in other readers.
+mod embedding;
 pub mod paragraph;
 
 use std::collections::BTreeMap;
@@ -8,8 +9,8 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui::pos2;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use pdfium_render::prelude::*;
-use subsetter::{GlyphRemapper, subset};
-use ttf_parser::{Face, Permissions};
+use subsetter::GlyphRemapper;
+use ttf_parser::Face;
 
 use crate::pdf::{PagePosition, document_point};
 
@@ -140,13 +141,7 @@ impl Font {
             let Ok(face) = Face::parse(&bytes, 0) else {
                 continue;
             };
-            if !matches!(
-                face.permissions(),
-                Some(Permissions::Installable | Permissions::Editable)
-            ) || !face.is_subsetting_allowed()
-                || !face.is_outline_embedding_allowed()
-                || face.tables().glyf.is_none()
-            {
+            if !embedding::allowed(&face) {
                 continue;
             }
             let Some(glyphs) = codes
@@ -169,7 +164,7 @@ impl Font {
                 widths[idx - 1] = Object::Integer(width);
                 ids[idx * 2..idx * 2 + 2].copy_from_slice(&remap.remap(glyph.0).to_be_bytes());
             }
-            let font = subset(&bytes, 0, &remap).context("無法嵌入本機字型")?;
+            let font = embedding::subset(&face, &remap).context("無法嵌入本機字型")?;
             let ps_name = face
                 .names()
                 .into_iter()

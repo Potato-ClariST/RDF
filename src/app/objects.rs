@@ -79,21 +79,29 @@ impl Reader {
 
     // Selection follows only the specific transform we just committed.
     // A later unrelated edit or Undo can change object indices.
-    pub(super) fn reset_after_edit(&mut self, focus: Option<i32>) {
-        if focus.is_some() || self.page >= self.count() {
-            self.navigate(focus.unwrap_or(self.page));
+    pub(super) fn reset_after_edit(&mut self, refresh: pdf::Refresh) {
+        if let pdf::Refresh::Navigate(to) = refresh {
+            self.navigate(to);
+            self.clear_rendering();
+            return;
+        }
+        if self.page >= self.count() {
+            self.navigate(self.page);
             self.clear_rendering();
             return;
         }
         // Keep a zoomed-in reader on the edited paragraph. A page reorder
         // or a removed page above navigates explicitly instead.
         let selected = self.object_tool.pending.take();
-        self.clear_rendering();
+        self.invalidate_rendering(refresh);
         self.restored_scroll = Some(self.scroll_offset);
         self.reset_scroll = false;
         if self.tool == PageTool::Object && self.editing {
             self.object_tool.selected = selected;
-        } else if !matches!(self.tool, PageTool::Ink | PageTool::Field) {
+        } else if !matches!(
+            self.tool,
+            PageTool::Ink | PageTool::Markup(_) | PageTool::Field
+        ) {
             self.set_tool(PageTool::Select);
         }
     }

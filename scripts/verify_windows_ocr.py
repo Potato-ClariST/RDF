@@ -170,6 +170,15 @@ def verify(root, cases):
             old, new = render(path, idx), render(saved, idx)
             if old.size != new.size or ImageChops.difference(old, new).getbbox() is not None:
                 raise AssertionError(f"{where} changed visible pixels")
+            # Comparing two blank renders can hide a missing font on a digital page.
+            visible = ImageChops.invert(new).getbbox()
+            if bool(phrase) != bool(visible):
+                raise AssertionError(f"{where} unexpected visible content bounds {visible}")
+            if phrase == "Existing digital text":
+                left, top, right, bottom = visible
+                if not (left < new.width * .1 and right > new.width * .38
+                        and .08 < top / new.height < bottom / new.height < .16):
+                    raise AssertionError(f"{where} digital text outside expected bounds {visible}")
         print(f"{name} passed ({len(headings)} {'page' if len(headings) == 1 else 'pages'})", flush=True)
     print(f"Verified {sum(map(len, cases.values()))} pages with pypdf and Poppler.")
 
@@ -263,7 +272,7 @@ def main():
         env.setdefault("RDF_PDFIUM_DIR", str(REPO / ".rdf-runtime"))
         env.update(RDF_OCR_MATRIX=str(root), RDF_OCR_SAMPLE=str(root / "Archive.pdf"))
         subprocess.run(
-            ["cargo", "+stable", "test", "--locked", "--release", "--target",
+            ["cargo", "test", "--locked", "--release", "--target",
              "x86_64-pc-windows-msvc", "edited_pdf_reopens_and_history_restores_content",
              "--", "--nocapture"], check=True, cwd=REPO, env=env
         )

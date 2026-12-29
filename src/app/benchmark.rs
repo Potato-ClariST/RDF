@@ -11,6 +11,8 @@ fn measure_search_layout() {
     reader.panel = Panel::Search;
     reader.query = "Review ledger".to_owned();
     reader.info = Some(Info {
+        backup: Default::default(),
+        recovered: None,
         path: None,
         pages: 270,
         dirty: false,

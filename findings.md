@@ -80,3 +80,9 @@
 
 - Rebuild appearance streams at the new field size to avoid stretching on another reader. Imported fields keep their original dimensions. Store literal line breaks separately from visual wrapping.
 - Verify shortcuts with focus on a toolbar button as well as an active text editor. The Windows Insert regression was visible only after keyboard activation of the designer.
+
+## Reading and recovery
+
+- A single-page restore needs the page aspect ratio before using the saved offset. Restoring against an estimated sheet first produced a second jump when the real page arrived. Keep the pending place until the text layer is ready.
+- A Windows file picker can drop a folder typed with an absolute filename via automation. Suggest a separate name in the original local directory for recovered documents. The packaged test verifies the displayed folder and suggested filename before pressing Save.
+- Keep a file lock on the slot while a draft is open, including during recovery. Only publish a complete replacement after writing and syncing it. Failed saves and interrupted recovery must leave a readable draft behind. A temporarily locked obsolete copy is retried before reuse.

@@ -28,6 +28,29 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+fn settings_dir() -> Option<PathBuf> {
+    std::env::var_os("RDF_SETTINGS_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+}
+
+fn profile_dir(capture: bool) -> Option<PathBuf> {
+    if let Some(dir) = settings_dir() {
+        return Some(dir);
+    }
+    if capture {
+        return None;
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(dir.join("RDF"));
+    }
+    eframe::storage_dir("RDF")
+}
+
 fn main() -> eframe::Result {
     let mut options = app::Launch::default();
     let mut size = [1280.0, 850.0];
@@ -36,7 +59,10 @@ fn main() -> eframe::Result {
         match argument.to_str() {
             Some("--example") => options.example = true,
             Some("--edit") => options.edit = true,
-            Some("--continuous") => options.continuous = true,
+            Some(flag @ ("--continuous" | "--single-page")) => {
+                options.single_page = flag == "--single-page";
+                options.force_view = true;
+            }
             Some("--compact") => size = [720.0, 560.0],
             Some("--capture") => options.capture = arguments.next().map(PathBuf::from),
             Some("--theme") => {
@@ -58,6 +84,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([620.0, 470.0]),
         renderer: eframe::Renderer::Glow,
         persist_window: false,
+        // Give a portable workspace (including release verification) its own
+        // tool colours and theme without touching the user's normal profile.
+        persistence_path: settings_dir().map(|dir| dir.join("rdf-settings.ron")),
         ..Default::default()
     };
     eframe::run_native(

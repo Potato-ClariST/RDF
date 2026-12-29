@@ -46,12 +46,17 @@ unsafe extern "C" fn write_block(
 
 /// Read flags from just this page without reserializing and parsing all
 /// content streams. The wrapper's LockedContents bit is off by one.
-pub fn annotation_flags(
+pub struct AnnotationStyle {
+    pub flags: i32,
+    pub color: Option<crate::review::Rgb>,
+}
+
+pub fn annotation_styles(
     engine: &Pdfium,
     source: &[u8],
     index: i32,
     count: usize,
-) -> Option<Vec<i32>> {
+) -> Option<Vec<AnnotationStyle>> {
     let expected = i32::try_from(count).ok()?;
     let mut flags = Vec::with_capacity(count);
     let bindings = engine.bindings();
@@ -71,11 +76,37 @@ pub fn annotation_flags(
                         break;
                     }
                     let value = bindings.FPDFAnnot_GetFlags(annotation);
+                    let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);
+                    let read = if bindings
+                        .FPDFAnnot_GetColor(annotation, 0, &mut r, &mut g, &mut b, &mut a)
+                        != 0
+                    {
+                        true
+                    } else if bindings.FPDFAnnot_GetObjectCount(annotation) > 0 {
+                        let path = bindings.FPDFAnnot_GetObject(annotation, 0);
+                        // /Text and /Highlight paint the fill. Never treat an
+                        // annotation handle itself as a path handle.
+                        !path.is_null()
+                            && if matches!(bindings.FPDFAnnot_GetSubtype(annotation), 1 | 9) {
+                                bindings
+                                    .FPDFPageObj_GetFillColor(path, &mut r, &mut g, &mut b, &mut a)
+                                    != 0
+                            } else {
+                                bindings.FPDFPageObj_GetStrokeColor(
+                                    path, &mut r, &mut g, &mut b, &mut a,
+                                ) != 0
+                            }
+                    } else {
+                        false
+                    };
                     bindings.FPDFPage_CloseAnnot(annotation);
                     if value < 0 {
                         break;
                     }
-                    flags.push(value);
+                    flags.push(AnnotationStyle {
+                        flags: value,
+                        color: read.then_some([r as u8, g as u8, b as u8]),
+                    });
                 }
             }
             bindings.FPDF_ClosePage(page);
@@ -128,6 +159,7 @@ pub fn add_ink(
     source: &[u8],
     page_index: i32,
     points: &[InkPoint],
+    color: crate::review::Rgb,
     limit: usize,
 ) -> Result<Vec<u8>> {
     ensure!(points.len() > 1, "請拖曳繪製筆跡");
@@ -143,6 +175,7 @@ pub fn add_ink(
         bounds.bottom = bounds.bottom.min(point.y);
         bounds.top = bounds.top.max(point.y);
     }
+    let [red, green, blue] = color.map(u32::from);
     const STROKE: f32 = 2.0;
     bounds.left -= STROKE;
     bounds.right += STROKE;
@@ -169,8 +202,14 @@ pub fn add_ink(
                     success = bindings
                         .FPDFAnnot_SetRect(annotation, std::ptr::from_ref(&bounds).cast())
                         != 0
-                        && bindings.FPDFAnnot_SetColor(annotation, STROKE_COLOR, 0, 76, 190, 255)
-                            != 0
+                        && bindings.FPDFAnnot_SetColor(
+                            annotation,
+                            STROKE_COLOR,
+                            red,
+                            green,
+                            blue,
+                            255,
+                        ) != 0
                         && bindings.FPDFAnnot_SetBorder(annotation, 0.0, 0.0, STROKE) != 0
                         && bindings.FPDFAnnot_AddInkStroke(
                             annotation,

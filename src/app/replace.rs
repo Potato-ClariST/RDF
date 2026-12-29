@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     job::Job,
-    pdf::replace::{Options, Plan},
+    pdf::replace::{Change, Options, Plan},
 };
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -41,7 +41,7 @@ impl Reader {
         self.focus_search = !self.replacement.focus;
     }
 
-    pub(super) fn replacement_input(&mut self, ui: &mut Ui) -> bool {
+    pub(super) fn replacement_input(&mut self, ui: &mut Ui, focus: bool) -> bool {
         if !self.replacement.open || !self.can_replace() {
             return false;
         }
@@ -51,10 +51,37 @@ impl Reader {
                 .id_salt("replace-with")
                 .hint_text("取代為"),
         );
-        if std::mem::take(&mut self.replacement.focus) {
-            response.request_focus();
+        if response.changed() {
+            self.find.review = false;
         }
-        response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+        if std::mem::take(&mut self.replacement.focus) || focus {
+            response.request_focus();
+            if let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id) {
+                use egui::text::{CCursor, CCursorRange};
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(0),
+                    CCursor::new(self.replacement.value.chars().count()),
+                )));
+                state.store(ui.ctx(), response.id);
+            }
+        }
+        !focus && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+    }
+
+    pub(super) fn replacement_continuation(&self) -> Option<find::Hit> {
+        if self.replacement.applying != Some(1) || self.replacement.scope != Scope::Current {
+            return None;
+        }
+        let within = self.current_hit()?;
+        let added = crate::page_text::matches_in(
+            self.replacement.value.chars(),
+            &self.query.trim().to_lowercase(),
+        )
+        .len();
+        Some(find::Hit {
+            page: self.page,
+            within: within + added,
+        })
     }
 
     pub(super) fn replace_controls(&mut self, ui: &mut Ui, enter: bool) {
@@ -67,6 +94,7 @@ impl Reader {
             }
             return;
         }
+        let previous = self.replacement.scope;
         ui.horizontal(|ui| {
             for (scope, label) in [
                 (Scope::Current, "這筆"),
@@ -76,36 +104,67 @@ impl Reader {
                 ui.selectable_value(&mut self.replacement.scope, scope, label);
             }
         });
-        let valid = match self.replacement.scope {
-            Scope::Current => self.current_hit().is_some(),
-            Scope::Page => self
-                .results
-                .as_ref()
-                .is_some_and(|r| r.iter().any(|m| m.page == self.page)),
-            Scope::All => self.match_count > 0,
-        };
-        let ready = valid && !self.busy && self.find.running.is_none();
+        if previous != self.replacement.scope {
+            self.find.review = false;
+        }
+        let ready = !self.busy
+            && !self.query.trim().is_empty()
+            && !self.find.review
+            && (self.results.is_none()
+                || self.find.running.is_some()
+                || (self.match_count > 0
+                    && (self.replacement.scope != Scope::Page
+                        || self
+                            .results
+                            .as_ref()
+                            .is_some_and(|r| r.iter().any(|m| m.page == self.page)))));
         ui.horizontal(|ui| {
-            let start = ui
-                .add_enabled(ready, button("預覽取代"))
-                .on_disabled_hover_text("請先搜尋並選擇相符的文字")
-                .clicked();
-            if start || (enter && ready) {
-                self.review_replacements();
-            } else if enter && self.find.running.is_none() {
-                self.begin_search(true);
+            let label = if self.find.review {
+                "搜尋中…"
+            } else {
+                "預覽取代"
+            };
+            if ui
+                .add_enabled(ready, button(label))
+                .on_hover_text("Enter")
+                .clicked()
+                || (enter && ready)
+            {
+                self.start_review();
             }
             if ui.button("收起").clicked() {
+                self.find.review = false;
                 self.replacement.open = false;
             }
         });
-        if self.match_count > 0 && !valid {
-            ui.small("點選結果或按 F3 選擇一筆");
+        if self.match_count > 0 && !ready && self.find.running.is_none() && !self.busy {
+            ui.small("本頁沒有相符文字，請切換頁面或範圍。");
         }
         ui.separator();
     }
 
-    fn review_replacements(&mut self) {
+    pub(super) fn start_review(&mut self) {
+        if self.results.is_none() && self.find.running.is_none() {
+            self.begin_search(self.replacement.scope != Scope::Page);
+        }
+        if self.find.running.is_some() {
+            self.find.review = true;
+        } else {
+            self.review_current_results();
+        }
+    }
+
+    pub(super) fn review_current_results(&mut self) {
+        if !self.replacement.open || self.panel != Panel::Search || !self.can_replace() || self.busy
+        {
+            return;
+        }
+        if self.replacement.scope == Scope::Current
+            && self.current_hit().is_none()
+            && self.match_count > 0
+        {
+            self.step_match(false);
+        }
         let Some(results) = &self.results else { return };
         let pages: Vec<_> = results
             .iter()
@@ -141,65 +200,63 @@ impl Reader {
         let mut apply = false;
         let mut cancel = false;
         let colors = Palette::current(ctx);
-        let modal=Modal::new(Id::new("replace-preview")).show(ctx,|ui|{
-            ui.set_width((ctx.content_rect().width()-72.).clamp(310.,530.));
-            ui.heading("預覽取代");
-            ui.add_space(4.);
-            let count=plan.count();
-            let summary=if plan.changes.is_empty() {
-                "沒有可安全取代的文字".to_owned()
-            }else{
-                format!("已選 {count} 筆 · 共 {} 行",plan.changes.len())
-            };
-            ui.horizontal(|ui|{
-                ui.strong(summary);
-                if plan.changes.len()>1{
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                        if ui.button("取消全選").clicked(){for change in &mut plan.changes { change.selected=false; }}
-                        if ui.button("全選").clicked(){for change in &mut plan.changes { change.selected=true; }}
-                    });
-                }
+        let deleting = self.replacement.value.trim().is_empty();
+        let modal = Modal::new(Id::new("replace-preview")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 72.).clamp(310., 550.));
+            ui.heading(if deleting {
+                "預覽刪除"
+            } else {
+                "預覽取代"
             });
-            if plan.skipped>0 {
-                ui.label(format!("已略過 {} 筆。相同文字、掃描文字、跨物件或整行刪除請分開處理。",plan.skipped));
+            ui.add_space(4.);
+            if plan.changes.is_empty() {
+                ui.strong("沒有可安全取代的文字");
+            } else {
+                summary(ui, plan);
+            }
+            if plan.skipped > 0 {
+                ui.label(format!(
+                    "已略過 {} 筆。文字相同、掃描文字、跨物件或整行刪除均不會更改。",
+                    plan.skipped
+                ));
             }
             if !plan.changes.is_empty() {
-                ui.add_space(4.);
-                let height=(ctx.content_rect().height()-282.).clamp(104.,375.);
-                let line=ui.text_style_height(&TextStyle::Body).max(18.);
-                let row=3.*line+4.*ui.spacing().item_spacing.y+16.;
-                ScrollArea::vertical().id_salt("change-list").max_height(height).show_rows(ui,row,plan.changes.len(),|ui,range|{
-                    for i in range {
-                        let change=&mut plan.changes[i];
-                        ui.push_id(i,|ui|{
-                            ui.allocate_ui_with_layout(vec2(ui.available_width(),row),Layout::top_down(Align::Min),|ui|{
-                                ui.separator();
-                                ui.checkbox(&mut change.selected,format!("第 {} 頁 · 第 {} 行 · {} 筆",change.page+1,i+1,change.count));
-                                let entry=|ui:&mut Ui, label:&str,value:&str,color:Color32|{
-                                    ui.horizontal(|ui|{
-                                        ui.small(label);
-                                        ui.add(Label::new(RichText::new(value).color(color)).truncate()).on_hover_text(value);
-                                    });
-                                };
-                                entry(ui,"原文",&change.before,colors.muted);
-                                entry(ui,"改為",&change.after,colors.accent);
-                            });
-                        });
-                    }
-                });
+                let reserved = if plan.skipped > 0 { 42. } else { 0. }
+                    + if self.error.is_some() { 60. } else { 0. };
+                let height = (ctx.content_rect().height() - 268. - reserved).clamp(100., 398.);
+                change_list(ui, plan, colors, height);
                 ui.separator();
-                ui.small("套用後可一次復原。若無法保留字型或文字重疊，整批將維持原狀。");
+                ui.label(
+                    RichText::new("整批可一次復原。如遇字型或排版問題，原文會保留。")
+                        .color(colors.muted)
+                        .size(14.),
+                );
             }
-            if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,error);}
+            if let Some(error) = &self.error {
+                ScrollArea::vertical()
+                    .id_salt("review-error")
+                    .max_height(54.)
+                    .show(ui, |ui| {
+                        ui.colored_label(colors.error, error);
+                    });
+            }
             ui.add_space(6.);
-            ui.horizontal(|ui|{
+            ui.horizontal(|ui| {
                 if !plan.changes.is_empty() {
-                    let enabled=plan.count()>0 && !self.busy;
-                    apply=ui.add_enabled(enabled,Button::new(RichText::new("套用取代").color(Color32::WHITE)).fill(colors.accent))
-                        .on_hover_text("Ctrl+Enter").clicked() ||
-                        (enabled && ui.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Enter)));
+                    let enabled = plan.count() > 0 && !self.busy;
+                    let action = if deleting {
+                        "確認刪除"
+                    } else {
+                        "套用取代"
+                    };
+                    apply = ui
+                        .add_enabled(enabled, primary(action, colors))
+                        .on_hover_text("Ctrl+Enter")
+                        .clicked()
+                        || (enabled
+                            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)));
                 }
-                cancel=ui.button("返回").clicked();
+                cancel = ui.button("返回").clicked();
             });
         });
         if apply {
@@ -221,4 +278,136 @@ impl Reader {
             self.replacement.focus = true;
         }
     }
+}
+
+fn summary(ui: &mut Ui, plan: &mut Plan) {
+    let count = plan.count();
+    ui.horizontal(|ui| {
+        ui.strong(format!("已選 {count} 筆 · 共 {} 行", plan.changes.len()));
+        if plan.changes.len() > 1 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let select = if ui.button("取消全選").clicked() {
+                    Some(false)
+                } else if ui.button("全選").clicked() {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(selected) = select {
+                    for change in &mut plan.changes {
+                        change.selected = selected;
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn change_list(ui: &mut Ui, plan: &mut Plan, colors: Palette, height: f32) {
+    ui.add_space(4.);
+    let row = ui.spacing().interact_size.y.max(24.)
+        + 2. * ui.text_style_height(&TextStyle::Body).max(19.)
+        + 24.;
+    ScrollArea::vertical()
+        .id_salt("change-list")
+        .max_height(height)
+        .show_rows(ui, row, plan.changes.len(), |ui, range| {
+            for i in range {
+                let change = &mut plan.changes[i];
+                ui.push_id(i, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), row),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.;
+                            ui.separator();
+                            let label =
+                                format!("第 {} 頁  ·  {} 筆", change.page + 1, change.spans.len());
+                            ui.checkbox(&mut change.selected, label);
+                            ui.add_enabled_ui(change.selected, |ui| {
+                                review_line(ui, change, false, colors);
+                                review_line(ui, change, true, colors);
+                            });
+                        },
+                    );
+                });
+            }
+        });
+}
+
+fn review_line(ui: &mut Ui, change: &Change, after: bool, colors: Palette) {
+    use egui::text::{LayoutJob, TextFormat};
+    use unicode_segmentation::UnicodeSegmentation;
+    let (label, value, ink, background) = if after {
+        ("改為", &change.after, colors.accent, colors.selection)
+    } else {
+        (
+            "原文",
+            &change.before,
+            colors.error,
+            colors.error.gamma_multiply(0.12),
+        )
+    };
+    let mut ranges = change
+        .spans
+        .iter()
+        .map(|s| {
+            if after {
+                s.after.clone()
+            } else {
+                s.before.clone()
+            }
+        })
+        .peekable();
+    let first = ranges.peek().map_or(0, |r| r.start);
+    // Show the changed word even at the end of a very long line. Keep the
+    // full text for the tooltip and bound layout work on the main thread.
+    let fits = value.chars().take(92).count() < 92
+        && ui
+            .painter()
+            .layout_no_wrap(value.clone(), FontId::proportional(15.), colors.text)
+            .size()
+            .x
+            <= ui.available_width() - 52.;
+    let mut at = if fits {
+        0
+    } else {
+        value[..first]
+            .grapheme_indices(true)
+            .rev()
+            .nth(9)
+            .map_or(0, |(i, _)| i)
+    };
+    let end = value[first..]
+        .char_indices()
+        .nth(128)
+        .map_or(value.len(), |(i, _)| first + i);
+    let normal = TextFormat {
+        font_id: FontId::proportional(15.),
+        color: colors.text,
+        ..Default::default()
+    };
+    let highlight = TextFormat {
+        color: ink,
+        background,
+        ..normal.clone()
+    };
+    let mut job = LayoutJob::default();
+    if at > 0 {
+        job.append("…", 0., normal.clone());
+    }
+    for range in ranges.take_while(|r| r.start < end) {
+        job.append(&value[at..range.start], 0., normal.clone());
+        at = range.end.min(end);
+        job.append(&value[range.start..at], 0., highlight.clone());
+    }
+    job.append(&value[at..end], 0., normal.clone());
+    if end < value.len() {
+        job.append("…", 0., normal);
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 18.;
+        ui.label(RichText::new(label).size(13.).color(colors.muted));
+        ui.add(Label::new(job).truncate()).on_hover_text(value);
+    });
 }

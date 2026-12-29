@@ -1,5 +1,41 @@
 # RDF on Windows x64
 
+## Continuous scrolling, colours and search in alpha.14
+
+On a 270-page ledger with a match on page 1, the first batch was ready in **8.61 ms**. Waiting for the full unprepared search took 236.86 ms, up 3.5% from alpha.13. The worker yields between batches to let a page draw or an edit proceed. Results for a term appearing late in the file can take longer to arrive. Worker timings exclude the request queue, page rendering and display latency.
+
+Median milliseconds from four alternating batches of seven samples per operation, using the same local Windows machine, PDFium and ledger as the [reproduction steps](#reproduction). See [all 1,652 measurements](performance-find-samples.csv). A dash means the corresponding measurement was unavailable in that build.
+
+| Operation | alpha.10 | alpha.13 | alpha.14 |
+| --- | ---: | ---: | ---: |
+| Open the document | 2.5779 | 2.2760 | 2.3013 |
+| Page sizes immediately after open | 1.4683 | 1.4366 | 1.4518 |
+| Read annotated page | 15.4632 | 3.5202 | 3.5105 |
+| Read ordinary page | 1.8877 | 1.6361 | 1.6723 |
+| Page sizes after reading text | 0.2167 | 1.4633 | 1.4756 |
+| Render at 1,280 px | 8.4454 | 5.3959 | 5.5663 |
+| Render at 2,816 px | 33.2426 | 18.6112 | 18.3223 |
+| Render an image page | 10.4195 | 7.4209 | 7.3540 |
+| Eight thumbnails | 7.6337 | 7.6352 | 7.6146 |
+| First matching batch, unprepared document | — | — | 8.6081 |
+| Search all pages without preparation | 221.0834 | 228.7548 | 236.8587 |
+| Prepare the index on a separate copy | — | 227.1838 | 224.1925 |
+| Submit a query with the index ready | — | 0.2499 | 0.2732 |
+| Find a different term | 218.6168 | 0.1930 | 0.2041 |
+| Find the same term again | 219.0998 | 0.1310 | 0.1391 |
+| Find a missing term | 218.4366 | 0.0841 | 0.0996 |
+| Lay out the search sidebar | 0.3174 | 0.0353 | 0.0387 |
+| Rotate page 2 | 18.8267 | 14.5452 | 14.4722 |
+| Undo rotation | 9.2739 | 0.1313 | 0.1505 |
+| Redo rotation | 9.2773 | 0.1040 | 0.1059 |
+| Save a new copy | 17.4226 | 9.5926 | 9.1209 |
+
+Repeat queries benefit from the index. A cached query took 0.139 ms in this run, compared with 0.131 ms in alpha.13. A separate copy used for preparation took 224.19 ms to index. The UI now keeps the page strip and nearby page textures when you add an annotation. The table measures the individual PDF and search operations, with scrolling and drawing checked separately in the [Windows screenshots](visual-validation.md).
+
+The local alpha.14 folder is 13,647,375 bytes. The EXE is 6,491,648 bytes and the ZIP is 6,636,868 bytes. The folder grew 1.1% from local alpha.13. Compared with alpha.10, the folder is 21.4% smaller and the EXE is 36.5% smaller. The offline PDFium DLL alone is 7,122,944 bytes. The whole application has yet to reach the 100× size or speed goal.
+
+The published Windows package has a 6,447,104-byte EXE, a 13,602,852-byte folder and a 6,624,274-byte ZIP. These are 36.9%, 21.6% and 15.9% smaller than alpha.10 respectively. Both release assets matched GitHub's SHA-256 digests. All 16 Windows captures matched the local build pixel for pixel. Poppler also produced identical images of all 15 pages across five workflows, including two saves with the same highlighter setting in different themes.
+
 ## Editing preview in alpha.13
 
 Four new batches compared three local versions on the same 270-page ledger. Each batch ran all versions and reversed the order on alternate rounds. The table reports median milliseconds across 28 samples per operation. Compare columns within the table. Machine load and absolute timings differ from the earlier run below. See the [1,624 individual measurements](performance-edit-samples.csv) and [reproduction steps](#reproduction).
@@ -31,13 +67,13 @@ The first search on an unprepared document took about 26 ms longer than the orig
 
 The local alpha.13 folder is 13,504,962 bytes with a 6,350,336-byte executable and 6,583,968-byte ZIP. Paragraph reflow and form design bring the folder 1.8% above the local alpha.12 build. Relative to the original, the folder is 22.2% smaller and the executable is 37.9% smaller. Whole-application size and speed remain well short of 100×. The same offline PDFium library is included.
 
-The [GitHub alpha.13 Windows build](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.13) has a 6,306,816-byte executable. Its six files add up to 13,461,463 bytes and the ZIP is 6,571,599 bytes. The downloaded package produced the same 11 Windows screenshots as the locally measured application.
+The GitHub alpha.13 Windows build has a 6,306,816-byte executable. Its six files add up to 13,461,463 bytes and the ZIP is 6,571,599 bytes. The downloaded package produced the same 11 Windows screenshots as the locally measured application.
 
 ## Earlier alpha.12 comparison
 
 ## Download and installation size
 
-The comparison uses the earlier trackpad-tested alpha.10 build from commit `634e2c2` and the locally packaged alpha.12 preview. Both contain the Windows PDFium 7763 library. Byte counts exclude temporary files, screenshots, the compiler cache and source code. The [published preview](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.12) was checked separately. It contains a 6,072,832-byte executable in a 13,226,009-byte folder. Its ZIP is 6,483,682 bytes. The local builds below ran the paired comparisons.
+The comparison uses the earlier trackpad-tested alpha.10 build and the locally packaged alpha.12 preview. Both contain the Windows PDFium 7763 library. Byte counts exclude temporary files, screenshots, the compiler cache and source code. The published preview was checked separately. It contains a 6,072,832-byte executable in a 13,226,009-byte folder. Its ZIP is 6,483,682 bytes. The local builds below ran the paired comparisons.
 
 | Item | Earlier bytes | Optimized bytes | Reduction |
 | --- | ---: | ---: | ---: |
@@ -51,7 +87,7 @@ The release profile uses size optimization, one code generation unit, full link-
 
 ## Saved scans
 
-Across the original 28-page Windows OCR set, the increase in PDF bytes fell from 102,827 on [alpha.10](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.10) to 78,953 on alpha.12. This is a 23.2% reduction in the added data. Each total subtracts the size of its own nine input files. The generated inputs differed by one byte overall. Two additional pages tilted by 4° in opposite directions were verified separately and excluded from the size comparison. The new text layer preserves the width of each word and separator and compresses the generated streams. The independent reader verified the text and unchanged page pixels after saving and opening again.
+Across the original 28-page Windows OCR set, the increase in PDF bytes fell from 102,827 on alpha.10 to 78,953 on alpha.12. This is a 23.2% reduction in the added data. Each total subtracts the size of its own nine input files. The generated inputs differed by one byte overall. Two additional pages tilted by 4° in opposite directions were verified separately and excluded from the size comparison. The new text layer preserves the width of each word and separator and compresses the generated streams. The independent reader verified the text and unchanged page pixels after saving and opening again.
 
 ## Timings
 
@@ -78,7 +114,7 @@ Median milliseconds over 28 samples per operation on the same Windows computer. 
 | Redo rotation | 16.044 | 0.228 | 70.40× |
 | Save to new local file | 56.936 | 44.982 | 1.27× |
 
-- When the search panel opens, idle worker time can prepare up to 512 pages with an approximate 16 MiB budget per document. Foreground requests take priority between pages. On a separate fresh copy of this file, preparation itself took **364.659 ms**. With that work complete, the first query for all 270 headings took **0.379 ms** after submission. The unprepared row above includes full extraction. Expect variability in that measurement. In the [run before the small-print OCR change](https://github.com/potato-clarist-lab/RDF/blob/0930bf568b1cf3ea54bfdafee6e57493a21ec3e1/docs/performance.md) the first unprepared search took 347.8 ms before optimization and 375.8 ms after. Any benefit at first submission depends on how much text is ready when the user presses Enter.
+- When the search panel opens, idle worker time can prepare up to 512 pages with an approximate 16 MiB budget per document. Foreground requests take priority between pages. On a separate fresh copy of this file, preparation itself took **364.659 ms**. With that work complete, the first query for all 270 headings took **0.379 ms** after submission. The unprepared row above includes full extraction. Expect variability in that measurement. In the run before the small-print OCR change the first unprepared search took 347.8 ms before optimization and 375.8 ms after. Any benefit at first submission depends on how much text is ready when the user presses Enter.
 - Search checks every page, including ones outside the cache. Unreadable pages do not shift result page numbers. Edits, OCR, undo and redo invalidate the index. No search text is written to disk. The large factors here apply to cached work. A 100× speedup across the application was not achieved.
 - The old annotation lookup serialized the entire document before the later page-size request. That incidentally warmed more page metadata. The new lookup reads the relevant annotation flags directly. The two text reads plus the following page sizes cost 29.452 ms and 11.673 ms respectively, adding their separate medians. The table also shows page sizes in isolation.
 - Page rendering uses an opaque RGBA allocation directly and checks for translucent pixels. The regression suite compares complete pixel buffers against the old conversion at multiple rotations and scales. Nonvisible nearby textures have a separate 32 MiB budget. Pinch events update the display immediately and coalesce full-resolution requests for 55 ms.
@@ -105,8 +141,8 @@ python scripts/fetch_pdfium.py .rdf-runtime
 python scripts/performance_fixture.py dist/bench/Ledger-270.pdf
 $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
 $env:RDF_BENCH_PDF = (Resolve-Path dist/bench/Ledger-270.pdf).Path
-cargo +stable test --release --locked --target x86_64-pc-windows-msvc measure_document_workflow -- --ignored --nocapture --test-threads=1
-cargo +stable test --release --locked --target x86_64-pc-windows-msvc measure_search_layout -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --target x86_64-pc-windows-msvc measure_document_workflow -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --target x86_64-pc-windows-msvc measure_search_layout -- --ignored --nocapture --test-threads=1
 ```
 
 The [document benchmark](../src/pdf/benchmark.rs) runs a warm-up and seven measured passes, creating a fresh document per pass. The [sidebar benchmark](../src/app/benchmark.rs) measures 24 frames per sample. Four paired batches alternate which build goes first. The baseline uses a separate checkout with the same test-only timing blocks for the common operations. Preparation runs only in the optimized build on a different document instance. File system caches were left enabled. [Per-batch samples](performance-samples.csv) are sorted within each group of seven as printed by the harness. [Windows screenshots](visual-validation.md) cover the reader, search, OCR and editor workflows.

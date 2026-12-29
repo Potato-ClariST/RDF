@@ -1,19 +1,19 @@
 # Task Plan: RDF desktop PDF reader and editor
 
 ## Goal
-A usable offline Windows PDF reader and editor with reliable navigation, selection, editing, page tools, and a verified Windows x64 GitHub release.
+Build an offline Windows PDF editor that can take on the work people use paid desktop PDF software for. Use [Acrobat Pro](https://www.adobe.com/acrobat/pricing/compare-versions.html) as a reference for editing, page organization, review, forms and document protection. Judge each workflow by how quickly a person can finish it, what survives saving, and whether an independent reader can open the result.
 
 ## Next Step
-Finish the Ctrl+H replacement preview, validate individual and grouped changes on Windows and repeat the 270-page comparison.
+Add toolbar zoom presets and a percentage field. Resume Phase 11 after Windows validation. Phase 14 covers merging, splitting and reordering.
 
 ## Current Phase
-Phase 8 · Find and replace
+Alpha.15 · Reading and recovery, source distribution and package checks
 
 ## Phases
 
 ### Phase 1: Requirements and discovery
 - [x] Record the reported gesture, copy and editing failures.
-- [x] Carry forward the original Windows release, dark mode, screenshot and self-hosted CI requirements.
+- [x] Include dark mode, Windows screenshots, CI and a Windows release.
 - **Status:** complete
 
 ### Phase 2: Core reading interactions
@@ -124,7 +124,7 @@ Phase 8 · Find and replace
 ### Phase 6: Release acceptance
 - [x] Re-test the complete reader and editor journeys on Windows and record screenshots from the running build.
 - [x] Verify zoom and scrolling on a physical Windows trackpad.
-- [x] Run Git-only light CI and full Rust verification on the organization's Linux heavy runner.
+- [x] Check patches and run the Rust test suite on Linux.
 - [x] Publish the Windows x64 ZIP and checksum to GitHub and run the downloaded alpha.10 executable. Keep releases labelled as previews until the full scope passes.
 - [x] Repeat CI, Windows release and end-to-end acceptance after the selection geometry correction.
 - [x] Verify CI and the Windows package after the underline correction.
@@ -138,35 +138,130 @@ Phase 8 · Find and replace
 - [x] Verify keyboard navigation, fill, undo and save/reopen on Windows. Capture editing and form workflows at normal and compact sizes in light and dark modes.
 - [x] Review the remaining limits for permanent redaction, signature checks, accessibility and performance. Record what was tested separately from what remains open.
 - [x] Publish the editing preview after the Linux checks and verify the downloaded Windows ZIP.
-- **Status:** passed for [alpha.13](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.13) on Windows. Further OCR work stays deferred.
+- **Status:** passed for alpha.13 on Windows. Further OCR work stays deferred.
 
-### Phase 8: Find, navigate and replace text
+### Phase 8: Find, navigate, replace and annotate
+- [x] Start every document in continuous scrolling mode by default. Keep single page view available, with the document's reading position retained during a switch.
+- [x] Provide named swatches and a custom colour option for highlights, other text markup, pen, shapes, notes and placed text. Preserve a tool's chosen colour while switching tools. Apply colours to previews and saved output and allow recolouring compatible annotations.
+- [x] Verify default scrolling, colour pickers and document contrast in both themes, compact and standard layouts, undo and redo, original and reopened PDF content. Check with an independent PDF reader.
 - [x] Show the first useful results while a large document is still being searched. Keep reading, switching tabs, edits and cancellation responsive. Compare time to first results and total time, with the original 270-page benchmark kept intact.
 - [x] Add previous and next occurrence navigation, F3 and Shift+F3. Show the active occurrence and reveal it even at high zoom or in continuous view. Keep the search behavior available in read-only files when copying is allowed.
 - [x] Add Ctrl+H and a reviewable replacement workflow. Support a single occurrence, a page and a whole document. Keep original fonts and re-read all edited text before accepting an edit. Keep scanned, clipped or incompatible text and protected documents safe. Treat a batch as one undo step.
-- [ ] Check keyboard navigation, dark and light themes, compact and standard Windows layouts, save/reopen, undo/redo and error handling. Verify the PDFs independently, include screenshots, and retest the performance and package.
-- [ ] Run self-hosted Linux CI and verify a downloaded Windows preview.
-- **Status:** ready for v0.1.0-alpha.14 preview release.
+- [x] Check keyboard navigation, dark and light themes, compact and standard Windows layouts, save/reopen, undo/redo and error handling. Verify the PDFs independently, include screenshots, and retest the performance and package.
+- [x] Run Linux CI and verify a downloaded Windows preview.
+- **Status:** passed for the alpha.14 preview on Windows. See [Windows evidence](docs/visual-validation.md).
+
+### Phase 9: Reading across pages and navigating documents
+- [x] Select text in either direction across continuous pages, scroll at the viewport edges while dragging, and copy in reading order. Respect copy permissions and skip empty pages.
+- [x] Apply a highlighter colour across pages in one gesture or from a selection. Keep underline and strikeout consistent. Verify one undo and redo, then save, reopen and independently check the marks.
+- [x] Offer Fit Width in single and continuous modes. Keep the reading position when resizing or changing panels. Keep manual zoom and Fit Page available.
+- [x] Follow links embedded in PDF pages, including page destinations and web links. Show the destination before opening a website. Ignore unsupported actions and keep text selection usable.
+- [x] Add per-tab previous and next view history for navigation jumps, including keyboard shortcuts. Retain page position and zoom without adding an entry for each scroll event.
+- [x] Reopen a saved PDF at its reading position and view mode, handle a changed page count, and provide control over remembered documents.
+- [x] Capture every workflow in the Windows app using synthetic documents. Include compact and standard layouts, both themes and failure cases.
+- **Status:** the Windows development and packaged builds passed. See the [screenshots and repeatable checks](docs/reading-recovery.md).
+
+### Phase 10: Autosave, recovery and recent files
+- [x] Periodically save modified documents to local recovery copies, including untitled documents and inactive tabs. Preserve the original until an explicit save. Show when a draft is safe or could not be saved.
+- [x] After an unexpected exit, offer to open a recovered copy, keep it for later or discard it. Handle missing, changed and damaged files, and protect live sessions. Do not store passwords or create plaintext recovery copies of protected PDFs.
+- [x] Clear obsolete drafts on successful save, explicit discard or return to a clean state. Verify the correct copy is retained on failure.
+- [x] Show recent files on startup and in the file menu. Support reopening, removing and clearing entries and handle missing files without changing them.
+- [x] Validate every feature with Windows screenshots, including an interrupted disposable process, restored content, an unchanged source and a separately saved result.
+- [x] Check the Windows preview and independently verify saved PDFs, including after recovery.
+- **Status:** Windows checks passed. See [results](progress.md).
+
+### Phase 11: Review, search and copying
+- [ ] Provide a document-wide comments list with navigation, replies, filters by type, colour and author, and a printable summary.
+- [ ] Add case-sensitive and whole-word search, search in comments and bookmarks, and search across local PDFs with cancellation and result previews.
+- [ ] Copy a selected image or a rectangular snapshot to the clipboard. Respect permissions and verify scale, rotation and pasted content.
+- **Status:** planned.
+
+### Phase 12: Printing, facing pages and reusable signatures
+- [ ] Preview and print multiple pages per sheet, booklets, tiled posters and a selected region. Verify output page order and scaling.
+- [ ] Add facing pages, continuous spreads, a separate cover option and a full-screen reading mode.
+- [ ] Reuse signatures and initials locally with explicit consent and deletion controls. Support flat-form symbols and optional autofill. Keep certificate signing distinct.
+- **Status:** planned.
+
+### Phase 13: Accessibility, document colours and protected viewing
+- [ ] Check complete keyboard and screen reader workflows. Add read-aloud and single-column reading for suitable documents.
+- [ ] Offer an optional high-contrast or dark document view without changing saved or printed colours.
+- [ ] Design and verify isolated document processing and restricted viewing for untrusted files, including explicit access to external resources.
+- **Status:** planned.
+
+### Phase 14: Make merging, splitting and reordering intuitive
+- [ ] Provide one page organizer with large thumbnails, page numbers, source filenames and multi-selection. Make Merge, Split and Reorder easy to discover in the same workspace.
+- [ ] Merge by dropping multiple files, choosing ranges and dragging sources into order. Preview the final sequence and choose the output name before writing.
+- [ ] Split by clicking between pages, selecting ranges or choosing a page count. Show each output file, page count and destination. Prevent accidental overwrites.
+- [ ] Reorder selected pages as a group with a visible insertion point, edge scrolling, keyboard controls and undo. Keep selection and the active page meaningful.
+- [ ] Validate each workflow visually on Windows with a first-time user scenario. Check cancellations, source integrity, page order, bookmarks, links, annotations and forms in independently reopened outputs.
+- **Status:** planned following feedback that the existing controls take too much effort to discover.
+
+### Phase 15: Source-available distribution and third-party notices
+These checks apply to the source tree and the Windows package for alpha.15.
+
+- [x] Account for locked dependencies, shipped Rust libraries, PDFium and its bundled components, fonts, copyrights and notices. Block unreviewed dependency or notice changes.
+- [x] Respect embedding and subsetting permissions. Retain the original embedding flags and legal names. Test allowed and denied fonts and inspect a saved Windows PDF.
+- [x] Make Linux checks and Windows tests prerequisites for publishing the verified ZIP.
+- [x] Include the project license in the repository and the Windows package. Keep third-party terms separate.
+- [x] Pin the Rust toolchain for local development, public Linux and Windows CI, and Windows packaging.
+- [ ] Download and verify both release assets and repeat the reading and recovery workflows.
+- **Status:** the project uses [Apache 2.0-NC](LICENSE). See the publication checks in [GitHub Actions](https://github.com/Potato-ClariST/RDF/actions).
+
+Alpha.15 development checks verified the Windows dependency inventory and the Microsoft JhengHei subsets extracted from ordinary and password-protected PDFs. Both retained the original OS/2 and name tables, editable flag 0x0008 and valid font checksum. See [progress.md](progress.md) for the package evidence.
+
+Run `python scripts/check_toolchain.py --install` and `python scripts/check_licenses.py` with Python 3.11+. After a dependency change, inspect the upstream terms and notice files, then run `python scripts/check_licenses.py --refresh` and review the generated diff. The pinned rustc supplies the Rust library notice.
+
+### Phase 9 follow-up: Percentage zoom
+- [ ] Offer common presets and a percentage entry in the reading toolbar. Reflect changes from gestures, commands and fit modes. Support compact layouts.
+- [ ] Verify the visible anchor, keyboard interaction, invalid input, both reading modes, restart and Windows screenshots before delivery.
+
+### Phase 16: Professional text, image and layout editing
+- [ ] Edit paragraphs with reflow, font fallback and alignment. Replace, crop and move images. Verify rotated pages, Chinese text, undo and independent rendering after save.
+
+### Phase 17: Optimization and privacy
+- [ ] Preview size and quality tradeoffs, downsample images and remove unused objects. Inspect and selectively remove metadata, hidden layers, attachments and prior revisions. Verify the resulting bytes.
+
+### Phase 18: Office conversion
+- [ ] Import and export DOCX, XLSX and PPTX. Compare editable paragraphs, tables, images and page breaks against independent Office readers. Report unsupported content.
+
+### Phase 19: Document comparison
+- [ ] Align inserted and reordered pages, highlight text and visual differences side by side and export a review report. Test scanned documents and unchanged controls.
+
+### Phase 20: Advanced forms
+- [ ] Detect likely fields for confirmation, add calculations and validation, and check tab order, values and appearance after filling in another reader.
+
+### Phase 21: Selective redaction and signature validation
+- [ ] Permanently remove selected content while preserving unrelated searchable text and vectors. Check extraction, hidden objects and previous revisions.
+- [ ] Validate certificate chains, timestamps, revocation status and signed revisions. Distinguish modified files, unknown trust and offline results.
+
+### Phase 22: Batch workflows
+- [ ] Save reusable action sequences with previews, cancellation, collision handling and per-file reports. Verify originals survive partial failures.
+
+### Phase 23: Advanced OCR (deferred)
+- [ ] Review and correct uncertain text, reading order, columns and tables. Measure multilingual accuracy, alignment and search after reopening.
+
+### Phase 24: Standards, accessibility and print production
+- [ ] Add PDF/A conversion and preflight, tagged reading order, alt text, PDF/UA checks, color profiles and print previews. Validate with independent tools and screen readers.
+
+### Phase 25: Source-available release and maintenance
+- [ ] Publish build instructions, a signed installer, portable packages and verified updates. Test upgrades, rollback, uninstall and offline use. Document license and contribution terms.
+
+For Phases 16–25, capture Windows screenshots for each new workflow, including error states. Verify document changes in a second reader and retain regression tests.
+
+## Paid editor benchmark
+Track the remaining professional workflows separately from preview acceptance. Compare mixed-font paragraph and image editing, batch conversion and export, document comparison, advanced forms, redaction that preserves unaffected content, signature validation and print fidelity. For each future workflow record a sample input, actions, Windows screenshots and independently checked output. Keep local documents offline by default.
 
 ## Known limits of this preview
 
 | Workflow | What the preview supports | What remains open |
 | --- | --- | --- |
+| Follow PDF links | Local pages, fit page or width and vertical destinations, plus confirmed HTTP and HTTPS | Honouring every destination rectangle, horizontal coordinate and explicit PDF zoom factor |
+| Recover after an interruption | The most recent successful local checkpoint of applied edits | Unapplied input inside dialogs, edits before the first checkpoint and recovery of undo stacks |
 | Change existing text | Reflow compatible lines with an adjustable width, spacing and PDF-rendered preview | Complex linked text frames, mixed-style paragraphs and automatic flow between pages |
+| Recolour marks | Change the colour of supported highlights, underlines, strikeouts, shapes, ink and notes | Locked annotations and complex, multi-colour or state-dependent appearances |
 | Work with scans | Use installed Windows English and Traditional Chinese OCR, one selected language per run | Recognize only the image regions of a page that already has text, review or correct the hidden text layer, and preserve row order when copying tables |
 | Use forms | Create, fill and edit eight standard AcroForm field types, including groups of radio buttons | Author nested field hierarchies, scripted calculations and XFA forms |
 | Redact | Export a flattened copy of the whole document | Keep unaffected text, links and form fields interactive after removing sensitive material |
 | Check signatures | Check integrity, signed revision and locally available trust | Online revocation and trusted timestamp verification |
 | Accessibility | Use keyboard navigation and exposed control labels | Complete a manual screen reader session on Windows |
 | Performance | Cached full-document search, quick history changes and a smaller offline folder | First query before indexing, startup and further size reduction. See [measurements](docs/performance.md). |
-
-## Decisions Made
-| Decision | Rationale |
-|----------|-----------|
-| Fix reading interactions and on-page editing first | The current alpha blocks basic daily PDF work. |
-| Keep PDF colour and page data independent of the UI theme | Dark mode must leave the document intact. |
-| Keep light CI Git-only and the Rust build on Linux heavy | The organization's light runners are intentionally minimal. |
-
-## Errors Encountered
-| Error | Resolution |
-|-------|------------|

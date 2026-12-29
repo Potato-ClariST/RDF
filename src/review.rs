@@ -7,7 +7,17 @@ use lopdf::{Document, Object, Stream, dictionary};
 use pdfium_render::prelude::*;
 
 use crate::page_text::Selection;
-use crate::pdf::document_rect;
+use crate::pdf::{PagePosition, document_point, document_rect};
+
+pub type Rgb = [u8; 3];
+pub const YELLOW: Rgb = [255, 212, 31];
+pub const BLUE: Rgb = [10, 77, 199];
+pub const RED: Rgb = [217, 23, 46];
+pub const INK: Rgb = [0, 76, 190];
+
+pub fn device_rgb(rgb: Rgb) -> [f32; 3] {
+    rgb.map(|v| f32::from(v) / 255.)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Markup {
@@ -246,7 +256,55 @@ fn numbers<const N: usize>(values: [f32; N]) -> Vec<Object> {
     values.map(Object::Real).to_vec()
 }
 
-pub fn add(bytes: &[u8], page: &PdfPage<'_>, index: i32, review: Review) -> Result<Vec<u8>> {
+pub fn add(
+    bytes: &[u8],
+    page: &PdfPage<'_>,
+    index: i32,
+    review: Review,
+    rgb: Rgb,
+) -> Result<Vec<u8>> {
+    let mut pdf = Document::load_mem(bytes)?;
+    let page_id = *pdf
+        .get_pages()
+        .get(&(u32::try_from(index)? + 1))
+        .context("找不到標記頁面")?;
+    draw(&mut pdf, page_id, page, review, rgb)?;
+    serialize(pdf)
+}
+
+/// Build one revision and parse the page tree once for the entire gesture.
+pub fn add_across_pages(
+    bytes: &[u8],
+    source: &PdfDocument<'_>,
+    ranges: &[(i32, Selection)],
+    kind: Markup,
+    rgb: Rgb,
+) -> Result<Vec<u8>> {
+    let mut pdf = Document::load_mem(bytes)?;
+    let pages = pdf.get_pages();
+    for &(index, range) in ranges {
+        let id = *pages
+            .get(&(u32::try_from(index)? + 1))
+            .context("找不到標記頁面")?;
+        draw(
+            &mut pdf,
+            id,
+            &source.pages().get(index)?,
+            Review::Text(kind, range),
+            rgb,
+        )
+        .with_context(|| format!("無法標記第 {} 頁", index + 1))?;
+    }
+    serialize(pdf)
+}
+
+fn draw(
+    pdf: &mut Document,
+    page_id: lopdf::ObjectId,
+    page: &PdfPage<'_>,
+    review: Review,
+    rgb: Rgb,
+) -> Result<()> {
     let rows = match review {
         Review::Text(markup, selection) => selected_rows(page, selection, markup)?,
         Review::Shape(_, area) => vec![Row::from_pdf(document_rect(page, area)?, 0)],
@@ -259,20 +317,16 @@ pub fn add(bytes: &[u8], page: &PdfPage<'_>, index: i32, review: Review) -> Resu
     let w = bbox.width();
     let h = bbox.height();
     ensure!(bbox.is_finite() && w > 0.0 && h > 0.0, "標記範圍無效");
-    let blue = [0.04, 0.30, 0.78];
-    let (name, color) = match review {
-        Review::Text(Markup::Highlight, _) => ("Highlight", [1.0, 0.83, 0.12]),
-        Review::Text(Markup::Underline, _) => ("Underline", blue),
-        Review::Text(Markup::Strikeout, _) => ("StrikeOut", [0.85, 0.09, 0.18]),
-        Review::Shape(Outline::Rectangle, _) => ("Square", blue),
-        Review::Shape(Outline::Ellipse, _) => ("Circle", blue),
+    let name = match review.kind() {
+        PdfPageAnnotationType::Highlight => "Highlight",
+        PdfPageAnnotationType::Underline => "Underline",
+        PdfPageAnnotationType::Strikeout => "StrikeOut",
+        PdfPageAnnotationType::Square => "Square",
+        PdfPageAnnotationType::Circle => "Circle",
+        _ => unreachable!(),
     };
+    let color = device_rgb(rgb);
     let [red, green, blue] = color;
-    let mut pdf = Document::load_mem(bytes)?;
-    let page_id = *pdf
-        .get_pages()
-        .get(&(u32::try_from(index)? + 1))
-        .context("找不到標記頁面")?;
     let mut annotation = dictionary! {
         "Type" => "Annot", "Subtype" => name, "P" => page_id,
         "C" => numbers(color), "F" => 4,
@@ -353,15 +407,67 @@ pub fn add(bytes: &[u8], page: &PdfPage<'_>, index: i32, review: Review) -> Resu
         output.into_bytes(),
     ));
     annotation.set("AP", dictionary! {"N"=>appearance});
+    append(pdf, page_id, annotation)
+}
+
+/// The standard /C entry is a hint to readers. An explicit normal appearance
+/// also keeps the note visible in readers that paint their own default icon.
+pub fn add_note(
+    bytes: &[u8],
+    page: &PdfPage<'_>,
+    index: i32,
+    position: PagePosition,
+    text: &str,
+    rgb: Rgb,
+) -> Result<Vec<u8>> {
+    ensure!(!text.trim().is_empty(), "請輸入註解");
+    let (x, y) = document_point(page, pos2(position.x, position.y))?;
+    let mut pdf = Document::load_mem(bytes)?;
+    let page_id = *pdf
+        .get_pages()
+        .get(&(u32::try_from(index)? + 1))
+        .context("找不到註解頁面")?;
+    let color = device_rgb(rgb);
+    let [r, g, b] = color;
+    let icon = format!(
+        "q {r} {g} {b} rg 0.15 G 1 w 1 1 m 1 17 l 12 17 l 17 12 l 17 1 l h B\n\
+         12 17 m 12 12 l 17 12 l S 4 10 m 10 10 l 4 7 m 14 7 l 4 4 m 11 4 l S Q\n"
+    );
+    let ap = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type"=>"XObject", "Subtype"=>"Form", "FormType"=>1,
+            "BBox"=>numbers([0.,0.,18.,18.]), "Resources"=>dictionary!{},
+        },
+        icon.into_bytes(),
+    ));
+    let annotation = dictionary! {
+        "Type"=>"Annot","Subtype"=>"Text", "P"=>page_id, "Name"=>"Comment",
+        "Contents"=>lopdf::text_string(text), "F"=>4, "C"=>numbers(color),
+        "Rect"=>numbers([x.value, y.value-18., x.value+18., y.value]),
+        "AP"=>dictionary!{"N"=>ap},
+    };
+    append(&mut pdf, page_id, annotation)?;
+    serialize(pdf)
+}
+
+fn append(
+    pdf: &mut Document,
+    page_id: lopdf::ObjectId,
+    annotation: lopdf::Dictionary,
+) -> Result<()> {
     let id = pdf.add_object(annotation);
     let page = pdf.get_dictionary(page_id)?;
     let mut items = if page.has(b"Annots") {
-        page.get_deref(b"Annots", &pdf)?.as_array()?.clone()
+        page.get_deref(b"Annots", pdf)?.as_array()?.clone()
     } else {
         Vec::new()
     };
     items.push(Object::Reference(id));
     pdf.get_dictionary_mut(page_id)?.set("Annots", items);
+    Ok(())
+}
+
+fn serialize(mut pdf: Document) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     pdf.save_to(&mut result)?;
     Ok(result)

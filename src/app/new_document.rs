@@ -210,7 +210,16 @@ impl Reader {
         let colors = Palette::current(ctx);
         let area = ui.available_rect_before_wrap();
         let width = (area.width() - 36.0).clamp(320.0, 566.0);
-        let card = Rect::from_center_size(area.center(), vec2(width, 310.0));
+        let rows = self
+            .recent_count()
+            .min(((area.height() - 318.) / 34.).clamp(1., 3.) as usize);
+        let extra = if rows > 0 {
+            48. + rows as f32 * 34.
+        } else {
+            0.
+        };
+        let base = (area.height() - extra - 16.).clamp(262., 310.);
+        let card = Rect::from_center_size(area.center(), vec2(width, base + extra));
         let drag = !self.busy && ctx.input(|input| !input.raw.hovered_files.is_empty());
         let painter = ui.painter().clone();
         painter.rect_filled(
@@ -296,13 +305,26 @@ impl Reader {
                 self.request(Request::Example);
             }
         });
-        painter.text(
-            content.left_bottom() + vec2(0.0, 5.0),
-            Align2::LEFT_BOTTOM,
-            "支援 PDF、PNG 與 JPEG",
-            FontId::proportional(13.0),
-            colors.muted,
-        );
+        if rows > 0 {
+            let top = card.top() + base - 21.;
+            painter.hline(content.x_range(), top, Stroke::new(1.0_f32, colors.border));
+            self.recent_home(
+                ui,
+                Rect::from_min_max(
+                    pos2(content.left(), top + 12.),
+                    pos2(content.right(), card.bottom() - 12.),
+                ),
+                rows,
+            );
+        } else if base >= 292. {
+            painter.text(
+                content.left_bottom() + vec2(0.0, 5.0),
+                Align2::LEFT_BOTTOM,
+                "支援 PDF、PNG 與 JPEG",
+                FontId::proportional(13.0),
+                colors.muted,
+            );
+        }
     }
 }
 

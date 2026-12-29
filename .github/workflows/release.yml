@@ -8,7 +8,12 @@ permissions:
   contents: read
 
 jobs:
+  linux:
+    uses: ./.github/workflows/ci.yml
+    with:
+      packaging: true
   windows:
+    needs: linux
     name: Windows x64 portable ZIP
     runs-on: windows-2025
     timeout-minutes: 40
@@ -18,15 +23,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Rust
-        run: rustup toolchain install stable --profile minimal
+      - name: Install and check the pinned Rust toolchain
+        run: python scripts/check_toolchain.py --install
       - name: Verify and install PDFium
         run: python scripts/fetch_pdfium.py .rdf-runtime
       - name: Test and package
         shell: pwsh
         run: |
           $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
-          cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+          cargo test --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/package-windows.ps1 -Tag $env:GITHUB_REF_NAME
       - name: Publish GitHub release

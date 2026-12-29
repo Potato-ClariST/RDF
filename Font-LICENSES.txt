@@ -144,6 +144,7 @@ Except as contained in this notice, the names of Gnome, the Gnome Foundation, an
 
 ========================================================================
 Ubuntu Light
+Copyright 2011 Canonical Ltd.  Licensed under the Ubuntu Font Licence 1.0
 
 -------------------------------
 UBUNTU FONT LICENCE Version 1.0
@@ -244,6 +245,7 @@ DEALINGS IN THE FONT SOFTWARE.
 
 ========================================================================
 Noto Emoji Regular
+Copyright 2013 Google Inc. All Rights Reserved.
 
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.

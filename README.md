@@ -2,25 +2,40 @@
 
 用 Rust 開發的離線 PDF 閱讀與編輯器。預覽版主要支援 Windows 64 位元。
 
+原創程式與文件採用 **Apache 2.0-NC（No Claude）**，屬於 source available 軟件。符合條款的使用者可以商用、修改及再散布。第 3 條訂明專利授權範圍及終止條件，第 10 條排除 Anthropic, PBC 與該條所定義的其他對象。詳見 [LICENSE](LICENSE)（`LicenseRef-Apache-2.0-NC`）。第三方元件沿用各自條款。
+
 到 [GitHub Releases](https://github.com/Potato-ClariST/RDF/releases) 下載 ZIP，解壓後執行 `RDF.exe`。請讓 `pdfium.dll` 留在執行檔旁。
 
-在右上角的「外觀」選單可選擇跟隨系統、淺色或深色。RDF 會記住選擇，PDF 頁面及縮圖維持文件原色。
+在右上角的「外觀」選單可選擇跟隨系統、淺色或深色。RDF 會記住選擇，PDF 頁面及縮圖維持文件原色。要分開儲存不同工作環境的外觀、工具顏色、閱讀紀錄及復原副本，可在啟動前把環境變數 `RDF_SETTINGS_DIR` 設為既有資料夾的絕對路徑。
 
 ## 閱讀與編輯
 
 - 按 Ctrl+N 或在首頁、檔案選單建立空白文件。可選 A3、A4、A5、Letter、Legal 或自訂毫米尺寸，並設定方向與頁數。插入空白頁時，預設沿用目前頁面大小。
 - 將 PDF 拖入視窗或按 Ctrl+O 開啟。Ctrl+Tab 切換分頁，Ctrl+W 關閉。各分頁分別保留頁碼、縮放與復原記錄。
-- 在「檢視」切換單頁或連續捲動。Ctrl+滾輪或捏合可在游標位置縮放，Ctrl+0 回到全頁。PDF 頁面上的游標使用黑白雙色。
-- 拖曳選取文字，雙擊選字，Ctrl+A 選取本頁文字。按 Ctrl+C 或使用右鍵選單複製。Ctrl+F 搜尋，F3 與 Shift+F3 切換上下筆結果；Ctrl+H 可預覽並取代「這筆」、「本頁」或「全部」相符文字，整批可一次復原。
+- 首次開啟文件時預設連續捲動。「檢視 → 單頁」切回逐頁閱讀。啟動時加上 `--single-page` 或 `--continuous` 可指定開啟模式。Ctrl+滾輪或捏合會在游標位置縮放，Ctrl+0 顯示全頁，Ctrl+2 配合頁寬。PDF 上的游標使用黑白雙色。
+- 按「返回」或 Alt+← 回到跳頁前的閱讀位置，Alt+→ 前進。也可用滑鼠側鍵。窄視窗的返回、前進按鈕在「檢視」選單內。各分頁有獨立的瀏覽記錄。
+- 點選文件內連結可跳頁。開啟 HTTP 或 HTTPS 網站前會顯示網址，請先確認來源。其他檔案、啟動程式等連結不會開啟。拖曳連結上的文字仍可選取。
+- 雙擊選字，Ctrl+A 選取本頁文字。連續模式可向上或向下跨頁拖選，靠近視窗邊緣會自動捲動。Ctrl+C 按頁序複製並略過空白頁。Ctrl+F 搜尋，F3 前往下一筆，Shift+F3 回到上一筆。
+- 按 Ctrl+H 後輸入搜尋文字，按 Tab 輸入替換文字。選「這筆」、「本頁」或「全部」，按 Enter 預覽。取消勾選要保留的行後，按 Ctrl+Enter 套用。替換文字留空表示刪除，Ctrl+Z 可一次復原整批修改。
 - 「編輯 → 內容」可新增多行文字、選擇字級、粗體和顏色。點選頁面設定位置，按「套用」或 Ctrl+Enter 完成。雙擊支援的文字即可修改原文。
 - 要改寫一段文字，雙擊段內一行並選「段落」。勾選「一併編輯相鄰的 … 行」可合併字型、顏色及行距一致的文字。調整欄寬和行距後按「預覽排版」，確認後按 Ctrl+Enter。若只想修改一行，可直接在「單行」模式按 Enter。
 - 「選取物件」可拖曳移動獨立文字或圖片，用角點等比例縮放。Enter 修改文字，Delete 移除物件，Esc 結束操作。Ctrl+Z 復原，Ctrl+Y 或 Ctrl+Shift+Z 重做。Ctrl+S 儲存，Ctrl+Shift+S 另存新檔。
-- 標記文字時可先選字再按「螢光筆」、「底線」或「刪除線」，也可先選工具再拖曳。右鍵選單提供相同功能。點選圖形後可以拖曳移動或拉動角點。筆跡可直接拖曳，文字註解可懸停查看、雙擊編輯。鎖定的標記會保留。
+- 選好文字後按右鍵，直接點「螢光筆」、「底線」或「刪除線」旁的色塊即可套用。要連續標記，可先在「編輯 → 內容」選工具和顏色，再於頁面上拖曳，按 Esc 結束。一次跨頁拖曳的文字標記可用一次 Ctrl+Z 復原。
+- 螢光筆、底線、刪除線、手寫、方框、橢圓、文字註解及新增文字會分別記住上次使用的顏色。按「自訂」可用色盤或輸入六位 HEX 色碼，例如 `#8D40CE`，再按「使用顏色」。
+- 要改變現有標記的顏色，先在編輯模式按 Esc 離開繪圖工具，點選標記後使用右側「標記顏色」。鎖定或外觀複雜的標記無法改色。圖形與筆跡可拖曳移動，方框及橢圓可拉動角點調整大小。將游標停在註解上可查看內容，雙擊可編輯。
 - 「編輯 → 頁面」可移動、旋轉、裁切、插入、刪除、合併、擷取、分割頁面及匯出 PNG。也可拖曳縮圖排序，或從「檔案」選單將圖片轉為 PDF。
 - 在「編輯」模式打開左側「目錄」可新增書籤。書籤旁的「...」可重新命名、調整順序與層級、連結至目前頁面，或刪除書籤及其子書籤。
 - 選「編輯 → 表單」，選擇欄位種類後點擊或拖曳頁面，也可按 Insert 在空白位置新增欄位。設定名稱、說明、必填與選項。每行填一個選項，單選按鈕需一次畫出整組範圍。點選頁面上的欄位或右方清單可修改設定或刪除。拖曳欄位可移動，拖曳角點可調整大小。
 - 點「填寫 · F6」開始填寫。方向鍵可選擇選項，在多選清單按空白鍵勾選，再按 Enter 套用。多行文字用 Enter 換行、Ctrl+Enter 套用。
 - 直接點選 AcroForm 文字欄位、核取方塊、單選按鈕、下拉選單、可輸入文字的下拉選單、單選或多選清單。F6 聚焦本頁第一個欄位，Tab 與 Shift+Tab 跨頁移動，Enter 或空白鍵操作欄位。Ctrl+P 在 Windows 選擇印表機與列印範圍。
+
+## 繼續閱讀與意外中斷
+
+- 首頁和「檔案 → 最近檔案」會列出最近開啟的 PDF。RDF 在本機記住最多 12 份文件的路徑、頁碼、位置、縮放及檢視模式。可移除單筆、清除全部或取消「記住檔案和閱讀位置」，原始 PDF 會保留。
+- 已套用的變更會在停止編輯約 1.5 秒後建立復原副本。連續編輯時最長約 8 秒排入暫存工作，PDF 引擎忙碌或大型文件可能需要更久。包含新文件及背景分頁。還在輸入框內、未按「套用」的內容不會暫存。
+- 看到「已暫存 · 未儲存」時，仍要按 Ctrl+S 寫入正式文件。如果暫存失敗，請立即另存新檔。Windows 預設將閱讀紀錄和復原副本放在 `%LOCALAPPDATA%\RDF`。復原副本可能包含整份 PDF，原檔路徑會記在本機。支援的加密文件會保留密碼保護，RDF 不會記住密碼。
+- 意外中斷後重開 RDF，選「復原副本」再另存新檔。可先選「稍後處理」，稍後從「檔案 → 復原文件」開啟。原檔有變更或遺失時，請核對復原內容。復原副本不包含原來的復原與重做記錄。
+- 儲存成功、復原到已儲存狀態或確認放棄修改後，RDF 會清除對應暫存。關閉閱讀紀錄不會刪除尚未處理的復原副本。
 
 ## 文件工具
 
@@ -52,13 +67,14 @@
 
 表單設計支援八種標準 AcroForm 欄位。RDF 建立的欄位可編輯選項，修改前請先更換將移除的已選值。匯入的簡單欄位可移動、重新命名及修改說明和必填設定，保留原有尺寸及匯出值。XFA、具有動作、巢狀結構或保護設定的欄位不支援修改設計。必填標示供填表時參考，未填完仍可儲存。移除表單欄位不能用來清除敏感資料。
 
-詳見[開發計畫](task_plan.md)、[Windows 操作截圖](docs/visual-validation.md)、[效能量測](docs/performance.md)和[驗證記錄](progress.md)。
+詳見[開發計畫](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.15/task_plan.md)、[Windows 操作截圖](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.15/docs/reading-recovery.md)、[效能量測](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.15/docs/performance.md)和[驗證記錄](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.15/progress.md)。
 
 ## 本機開發
 
-需要 Rust stable、Python 3.11 或更新版本。Windows 的 Rust MSVC target 需要 Visual Studio Build Tools 和 Windows SDK。
+專案以 `rust-toolchain.toml` 鎖定 Rust 1.101.0。請先安裝 rustup 及 Python 3.11 或更新版本。Windows 的 Rust MSVC target 需要 Visual Studio Build Tools 和 Windows SDK。
 
 ```powershell
+python scripts/check_toolchain.py --install
 python scripts/fetch_pdfium.py
 $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
 cargo test --locked
@@ -71,15 +87,16 @@ Windows 本機 OCR 驗證另需兩種 OCR 語言、微軟正黑體、Segoe UI、
 
 在 Windows 桌面使用 PowerShell 7，可執行 `python scripts/verify_windows_ocr.py --package "解壓縮資料夾\RDF.exe"`。這個測試會透過 Windows 輔助功能操作發行版，檢查單頁辨識、傾斜掃描件的小字與金額、切換語言、復原、重做與整份文件辨識，再用獨立工具核對儲存後的文字及原圖。測試只處理暫存資料夾中的合成文件。
 
-[Windows 畫面與操作驗證](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.14/docs/visual-validation.md) · [效能與檔案大小測試](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.14/docs/performance.md)
+[Windows 畫面與操作驗證](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.15/docs/visual-validation.md) · [效能與檔案大小測試](https://github.com/Potato-ClariST/RDF/blob/v0.1.0-alpha.15/docs/performance.md)
+
+## 第三方聲明
+
+Windows 套件裡的 `THIRD-PARTY-NOTICES.txt`、`COPYRIGHT-library.html`、`PDFium-LICENSE.txt`、`Lopdf-LICENSE.txt` 及 `Font-LICENSES.txt` 列出依賴套件、Rust 函式庫、PDF 引擎與字型的相關聲明。新增文字時只使用允許編輯用途嵌入和建立子集的本機 TrueType 字型，並保留字型原有的名稱和嵌入旗標。
+
+用 `python scripts/check_licenses.py` 比對鎖定套件與已審閱的授權及聲明。Windows 打包時會核對實際 ZIP 的檔名、程式、DLL、說明檔、專案 LICENSE、編譯器所附的 Rust 函式庫聲明及其他第三方聲明。
 
 ## GitHub Actions
 
-| 工作 | 內容 | GitHub-hosted runner |
-| --- | --- | --- |
-| Linux (x64) | Git 空白與衝突檢查、Rustfmt、Clippy、PDF 測試、release build | `ubuntu-latest` |
-| Windows (x64) | Clippy 及 Windows 測試套件（含 Windows 相關模組） | `windows-2025` |
+推送到 main、開啟 PR 或手動執行 CI 時，GitHub 的標準 Linux x64 和 Windows x64 runner 會使用專案鎖定的 Rust 版本。Linux 會檢查格式、依賴與授權，執行測試和最佳化建置。Windows 會執行原生測試。兩者都會執行 Clippy。
 
-CI 使用 GitHub-hosted runner，於 `main` 推送及所有 Pull Request（包含外部 fork）自動執行。
-
-`v*` tag 使用 GitHub-hosted Windows runner 編譯及打包 Windows x64 版本，並發佈 GitHub Release。tag 需要與 Cargo package 版本一致。預發行 tag 會發佈為 prerelease，並附上 ZIP 和 SHA-256 檔案。
+推送與 Cargo 套件版本一致的 v* 標籤後，Release 會先跑 Linux 檢查，再執行 Windows x64 最佳化測試、建立及核對 ZIP，並發佈 ZIP 和 SHA-256 檔案。也可在 Windows 執行 `./scripts/package-windows.ps1 -Tag v0.1.0-alpha.15` 在本機建立同一格式的套件。

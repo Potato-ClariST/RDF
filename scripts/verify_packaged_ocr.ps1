@@ -18,6 +18,9 @@ $start = [System.Diagnostics.ProcessStartInfo]::new($exe)
 $start.WorkingDirectory = $dir
 $start.UseShellExecute = $false
 $null = $start.Environment.Remove("RDF_PDFIUM_DIR")
+# Keep test paths, history and recovery copies in this temporary workspace.
+$settings = Join-Path $root "settings-$Language"
+$start.Environment["RDF_SETTINGS_DIR"] = [IO.Directory]::CreateDirectory($settings).FullName
 $start.ArgumentList.Add('--theme')
 $start.ArgumentList.Add($(if ($Language -eq 'English') { 'light' } else { 'dark' }))
 $start.ArgumentList.Add($doc)

@@ -15,7 +15,12 @@ pub(super) struct State {
     scanned: i32,
     ordinal: usize,
     jump: bool,
-    reveal: bool,
+    // This state belongs to a single query. Edits, cancellations and tab
+    // switches discard pending previews and continuation positions with it.
+    pub review: bool,
+    pub stopped: bool,
+    pub resume: Option<Hit>,
+    pub(super) reveal: bool,
     row: Option<usize>,
 }
 
@@ -58,6 +63,23 @@ fn destination(results: &[Match], active: Option<Hit>, page: i32, back: bool) ->
     })
 }
 
+// Removing one occurrence shifts its successor into the old slot. If the
+// replacement includes the term, the caller advances past those new matches.
+fn following(rows: &[Match], at: Hit) -> Option<Hit> {
+    let index = rows.partition_point(|row| row.page < at.page);
+    let same = rows.get(index).is_some_and(|row| row.page == at.page);
+    if same && at.within < rows[index].count {
+        return Some(at);
+    }
+    let row = rows
+        .get(index + usize::from(same))
+        .or_else(|| rows.first())?;
+    Some(Hit {
+        page: row.page,
+        within: 0,
+    })
+}
+
 impl Reader {
     pub(super) fn reset_search(&mut self) {
         if let Some(job) = self.find.running.take() {
@@ -68,6 +90,11 @@ impl Reader {
         self.search_marks.clear();
         self.match_count = 0;
         self.results = None;
+    }
+
+    pub(super) fn stop_search(&mut self) {
+        self.reset_search();
+        self.find.stopped = true;
     }
 
     pub(super) fn begin_search(&mut self, jump: bool) {
@@ -99,9 +126,27 @@ impl Reader {
         if current_added {
             self.update_search_marks();
         }
-        if self.find.jump && can_jump && !self.busy && self.panel == Panel::Search {
+        if self.busy || self.panel != Panel::Search {
+            self.find.review = false;
+            self.find.resume = None;
+            return;
+        }
+        if self.find.jump && can_jump {
             self.find.jump = false;
             self.step_match(false);
+        }
+        if q.next.is_none() {
+            if let Some(previous) = self.find.resume.take()
+                && self.page == previous.page
+                && self.find.active.is_none()
+                && let Some(rows) = &self.results
+                && let Some(next) = following(rows, previous)
+            {
+                self.go_to_hit(next);
+            }
+            if std::mem::take(&mut self.find.review) {
+                self.review_current_results();
+            }
         }
     }
 
@@ -187,13 +232,13 @@ impl Reader {
         if field.changed() {
             self.reset_search();
         }
-        let replacing = self.replacement_input(ui);
         let enter = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
         let ready = !self.busy && !self.query.trim().is_empty();
+        let replacing = self.replacement_input(ui, enter && ready);
         ui.horizontal(|ui| {
             if self.find.running.is_some() {
                 if ui.button("停止搜尋").clicked() {
-                    self.reset_search();
+                    self.stop_search();
                 }
             } else if ui.add_enabled(ready, button("搜尋全文")).clicked() {
                 self.begin_search(true);
@@ -220,7 +265,9 @@ impl Reader {
             } else if self.find.running.is_none() {
                 self.begin_search(true);
             }
-            field.request_focus();
+            if !self.replacement.open {
+                field.request_focus();
+            }
         }
         if self.find.running.is_some() {
             ui.add(
@@ -300,6 +347,22 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_continues_at_the_same_slot_or_wraps_across_empty_pages() {
+        let row = |page, count| Match {
+            page,
+            count,
+            excerpt: String::new(),
+        };
+        let h = |page, within| Hit { page, within };
+        let rows = [row(0, 3), row(2, 1)];
+        assert_eq!(following(&rows, h(0, 1)), Some(h(0, 1)));
+        assert_eq!(following(&rows, h(0, 3)), Some(h(2, 0)));
+        assert_eq!(following(&rows, h(1, 0)), Some(h(2, 0)));
+        assert_eq!(following(&rows, h(2, 1)), Some(h(0, 0)));
+        assert_eq!(following(&[], h(1, 0)), None);
+    }
 
     #[test]
     fn moves_between_occurrences_wrapping_across_empty_pages() {

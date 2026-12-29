@@ -8,21 +8,36 @@ pub struct PageStrip {
     pages: Vec<Rect>,
     viewport: Vec2,
     zoom: f32,
+    pub fit_width: bool,
+    pub fitting: f32,
     pub size: Vec2,
 }
 
 impl PageStrip {
     pub fn new(sizes: &[Vec2], viewport: Vec2, zoom: f32) -> Self {
+        Self::for_view(sizes, viewport, zoom, false)
+    }
+
+    pub fn for_view(sizes: &[Vec2], viewport: Vec2, zoom: f32, fit_width: bool) -> Self {
         let largest = sizes.iter().copied().fold(Vec2::splat(1.0), Vec2::max);
         let available = (viewport - Vec2::splat(2.0 * MARGIN)).max(Vec2::splat(80.0));
         let fitting = (available.x / largest.x).min(available.y / largest.y);
         let scale = fitting * zoom;
-        let width = (largest.x * scale + 2.0 * MARGIN).max(viewport.x);
+        let width = if fit_width {
+            viewport.x
+        } else {
+            (largest.x * scale + 2.0 * MARGIN).max(viewport.x)
+        };
         let mut y = MARGIN;
         let pages = sizes
             .iter()
             .map(|size| {
-                let size = *size * scale;
+                let size = *size
+                    * if fit_width {
+                        available.x / size.x.max(1.)
+                    } else {
+                        scale
+                    };
                 let page = Rect::from_min_size(pos2((width - size.x) / 2.0, y), size);
                 y = page.bottom() + MARGIN;
                 page
@@ -32,6 +47,8 @@ impl PageStrip {
             pages,
             viewport,
             zoom,
+            fitting,
+            fit_width,
             size: vec2(width, y),
         }
     }

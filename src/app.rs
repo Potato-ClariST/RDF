@@ -12,19 +12,26 @@ mod designer;
 mod document_tools;
 mod editor;
 mod find;
+mod library;
+mod navigation;
+use navigation::{Fit, History, Place};
 mod new_document;
 mod objects;
+mod paint;
 mod paragraph;
+mod recovery;
 mod redaction;
 mod replace;
+mod selection;
 
 use crate::appearance::{self, Palette};
 use crate::bookmarks::{BookmarkEdit, BookmarkOperation};
 use crate::page_strip::PageStrip;
 use crate::page_text::{
     AnnotationGeometry, AnnotationMark, ChoiceField, ChoiceKind, ChoiceSelection, FormField,
-    FormValue, PageText, Selection, TextHighlight,
+    FormValue, PageText, Selection, TextHighlight, TextSpan,
 };
+use crate::pdf::links::{Link, Target as LinkTarget, View as DestinationView};
 use crate::pdf::{
     self, Edit, Event as PdfEvent, Info, Match, PagePosition, Render, Request, TabId,
 };
@@ -37,7 +44,8 @@ pub struct Launch {
     pub files: Vec<PathBuf>,
     pub example: bool,
     pub edit: bool,
-    pub continuous: bool,
+    pub single_page: bool,
+    pub force_view: bool,
     pub capture: Option<PathBuf>,
     pub theme: Option<ThemePreference>,
 }
@@ -47,14 +55,36 @@ enum Intent {
     Quit,
 }
 
+/// Last rendered page and viewport, both in logical points. Use the same
+/// reading position across panel changes, resizes and layout switches.
+#[derive(Clone, Copy)]
+struct PageView {
+    index: i32,
+    bounds: Rect,
+    viewport: Vec2,
+}
+
+impl PageView {
+    fn adjusted(self, previous: Self, scroll: Vec2) -> Vec2 {
+        let anchor = vec2(0.5, 0.25);
+        let local = (scroll + anchor * previous.viewport - previous.bounds.min.to_vec2())
+            / previous.bounds.size();
+        (self.bounds.min.to_vec2() + local * self.bounds.size() - anchor * self.viewport)
+            .max(Vec2::ZERO)
+    }
+}
+
 struct Tab {
     id: TabId,
     title: String,
     dirty: bool,
     page: i32,
-    fit: bool,
+    fit: Fit,
+    history: History,
+    pending_place: Option<Place>,
     zoom: f32,
     scroll: Vec2,
+    view: Option<PageView>,
     continuous: bool,
 }
 
@@ -211,14 +241,21 @@ pub struct Reader {
     panel: Panel,
     editing: bool,
     continuous: bool,
+    default_continuous: bool,
+    force_view: bool,
+    library: library::Library,
+    recovery: recovery::Recovery,
     page_sizes: Vec<Vec2>,
     strip: Option<PageStrip>,
     zoom_render_at: f64,
     pending_sizes: bool,
-    fit: bool,
+    fit: Fit,
+    history: History,
+    pending_place: Option<Place>,
     zoom: f32,
     zoom_step: f32,
     scroll_offset: Vec2,
+    page_view: Option<PageView>,
     reset_scroll: bool,
     restored_scroll: Option<Vec2>,
     textures: HashMap<Render, TextureHandle>,
@@ -242,12 +279,17 @@ pub struct Reader {
     focus_search: bool,
     page_text: HashMap<i32, Option<PageText>>,
     pending_text: Option<i32>,
-    selection: Option<Selection>,
+    pending_link: Option<LinkTarget>,
+    website: Option<url::Url>,
+    selection: Option<TextSpan>,
+    selecting: Option<selection::Drag>,
     draft: Option<TextDraft>,
     choice_draft: Option<ChoiceDraft>,
     focus_form: Option<FormFocus>,
     focused_field: Option<(Id, i32, usize)>,
     text_style: crate::placed_text::Style,
+    paint: paint::ToolColors,
+    recoloring: Option<usize>,
     multiline_insert: bool,
     local_font: bool,
     tool: PageTool,
@@ -276,20 +318,21 @@ impl Reader {
             .unwrap_or(ThemePreference::System);
         appearance::configure(&cc.egui_ctx);
         appearance::apply(&cc.egui_ctx, theme);
-        let (tx, rx) = pdf::start(cc.egui_ctx.clone());
-        let reader = Self::with_worker(launch, theme, tx, rx);
+        let profile = crate::profile_dir(launch.capture.is_some());
+        let (tx, rx) = pdf::start(cc.egui_ctx.clone(), profile.clone());
+        let mut reader = Self::with_worker(launch, theme, tx, rx);
+        reader.library = library::Library::load(profile.as_deref());
+        reader.load_colors(cc.storage);
         #[cfg(windows)]
-        let reader = {
+        {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-            let mut reader = reader;
             if let Ok(handle) = cc.window_handle()
                 && let RawWindowHandle::Win32(handle) = handle.as_raw()
             {
                 reader.window = handle.hwnd.get();
             }
-            reader
-        };
+        }
         reader
     }
 
@@ -313,15 +356,22 @@ impl Reader {
             page: 0,
             panel: Panel::Pages,
             editing: launch.edit,
-            continuous: launch.continuous,
+            continuous: !launch.single_page,
+            default_continuous: !launch.single_page,
+            force_view: launch.force_view,
+            library: Default::default(),
+            recovery: Default::default(),
             page_sizes: Vec::new(),
             strip: None,
             zoom_render_at: 0.0,
             pending_sizes: false,
-            fit: true,
+            fit: Fit::Page,
+            history: History::default(),
+            pending_place: None,
             zoom: 1.0,
             zoom_step: 1.0,
             scroll_offset: Vec2::ZERO,
+            page_view: None,
             reset_scroll: false,
             restored_scroll: None,
             textures: HashMap::new(),
@@ -345,12 +395,17 @@ impl Reader {
             focus_search: false,
             page_text: HashMap::new(),
             pending_text: None,
+            pending_link: None,
+            website: None,
+            selecting: None,
             selection: None,
             draft: None,
             choice_draft: None,
             focus_form: None,
             focused_field: None,
             text_style: Default::default(),
+            paint: Default::default(),
+            recoloring: None,
             multiline_insert: false,
             local_font: false,
             tool: PageTool::Select,
@@ -403,6 +458,25 @@ impl Reader {
     fn process_events(&mut self, ctx: &Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                PdfEvent::MissingRecent(path) => {
+                    self.busy = false;
+                    self.library.showing = true;
+                    self.error = Some(format!(
+                        "找不到「{}」，檔案可能已移動或刪除。可從清單移除紀錄。",
+                        file_name(&path)
+                    ));
+                }
+                PdfEvent::Drafts { offers, startup } => {
+                    if !startup {
+                        self.busy = false;
+                    }
+                    self.recovery.list(offers);
+                }
+                PdfEvent::Checkpointed(id, status) => self.checkpointed(id, status),
+                PdfEvent::RecoveryPassword(key, retry) => {
+                    self.busy = false;
+                    self.recovery.password(key, retry);
+                }
                 #[cfg(windows)]
                 PdfEvent::Signatures(reports, path) => {
                     self.busy = false;
@@ -418,6 +492,7 @@ impl Reader {
                 PdfEvent::TabSelected { active, closed } => {
                     self.busy = false;
                     self.select_tab(active, closed);
+                    self.recovered_tab(closed);
                     if std::mem::take(&mut self.quit_after_tab_change) {
                         self.quit(ctx);
                     }
@@ -428,7 +503,7 @@ impl Reader {
                 PdfEvent::Recognized(info, first, changed, skipped) => {
                     self.busy = false;
                     self.tools.job = None;
-                    self.info = Some(info);
+                    self.replace_info(Some(info));
                     self.navigate(first);
                     self.clear_rendering();
                     self.invalidate_search();
@@ -464,8 +539,9 @@ impl Reader {
                     self.tools.job = None;
                     self.replacement.preview = Some(plan);
                 }
-                PdfEvent::Updated(info, focus) => {
+                PdfEvent::Updated(info, refresh) => {
                     self.busy = false;
+                    let resume = self.replacement_continuation();
                     if let Some(count) = self.replacement.applying.take() {
                         self.replacement.preview = None;
                         self.tools.job = None;
@@ -483,13 +559,24 @@ impl Reader {
                     self.draft = None;
                     self.choice_draft = None;
                     self.designer.draft = None;
-                    self.info = Some(info);
-                    self.reset_after_edit(focus);
+                    self.replace_info(Some(info));
+                    let recolored = self.recoloring.take();
+                    self.reset_after_edit(refresh);
+                    if recolored.is_some() {
+                        self.selected_annotation = recolored;
+                    }
                     self.invalidate_search();
+                    self.find.resume = resume;
                 }
                 PdfEvent::Saved(info) => {
                     self.busy = false;
-                    self.info = Some(info);
+                    if self.info.as_ref().and_then(|i| i.path.as_ref()) != info.path.as_ref() {
+                        self.remember_position();
+                        if let Some(path) = &info.path {
+                            self.library.opened(path);
+                        }
+                    }
+                    self.replace_info(Some(info));
                     self.status = "已儲存".into();
                     if let Some(intent) = self.after_save.take() {
                         self.follow(intent, ctx);
@@ -542,6 +629,10 @@ impl Reader {
                     }
                 }
                 PdfEvent::Matches(query, results) => self.receive_matches(query, results),
+                PdfEvent::CopiedSelection(text) => {
+                    self.busy = false;
+                    self.copy_result(ctx, text);
+                }
                 PdfEvent::Text(text) => {
                     if text.trim().is_empty() {
                         self.status = "這一頁沒有可複製的文字".into();
@@ -582,18 +673,21 @@ impl Reader {
                     self.strip = None;
                 }
                 PdfEvent::Cancelled => {
+                    self.recoloring = None;
                     self.replacement.applying = None;
                     self.tools.job = None;
                     self.busy = false;
                     self.status = crate::job::Cancelled.to_string();
                 }
                 PdfEvent::Failure(error) => {
+                    self.recoloring = None;
                     self.replacement.applying = None;
                     self.object_failure();
                     self.tools.job = None;
                     self.busy = false;
                     self.after_save = None;
                     self.quit_after_tab_change = false;
+                    self.recovery.opening = None;
                     self.error = Some(error);
                 }
             }
@@ -608,18 +702,28 @@ impl Reader {
         }
     }
 
+    fn replace_info(&mut self, info: Option<Info>) {
+        if let (Some(id), Some(info)) = (self.active_tab, info.as_ref()) {
+            self.recovery.sync_warning(id, &info.backup);
+        }
+        self.info = info;
+    }
+
     fn select_tab(&mut self, active: Option<(TabId, Info)>, closed: Option<TabId>) {
+        self.remember_position();
         if let Some(closed) = closed {
             self.tabs.retain(|tab| tab.id != closed);
         }
         let next_id = active.as_ref().map(|(id, _)| *id);
         if self.active_tab == next_id {
-            self.info = active.map(|(_, info)| info);
+            self.replace_info(active.map(|(_, info)| info));
             if self.find.running.is_some() {
                 self.invalidate_search();
             }
             return;
         }
+        self.pending_link = None;
+        self.website = None;
         self.focus_form = None;
         self.focused_field = None;
         if let Some(info) = &self.info
@@ -632,43 +736,61 @@ impl Reader {
             tab.dirty = info.dirty;
             tab.page = self.page;
             tab.fit = self.fit;
+            tab.history = std::mem::take(&mut self.history);
+            tab.pending_place = self.pending_place.take();
             tab.zoom = self.zoom;
-            tab.scroll = self.scroll_offset;
+            tab.scroll = self.restored_scroll.unwrap_or(self.scroll_offset);
+            tab.view = self.page_view;
             tab.continuous = self.continuous;
         }
         self.active_tab = next_id;
-        self.info = active.map(|(_, info)| info);
+        self.replace_info(active.map(|(_, info)| info));
         if !self.access().edit {
             self.editing = false;
         }
         self.page = 0;
-        self.fit = true;
+        self.fit = Fit::Page;
+        self.history = History::default();
+        self.pending_place = None;
+        self.zoom_step = 1.;
         self.zoom = 1.0;
+        self.page_view = None;
         self.restored_scroll = None;
         self.reset_scroll = true;
+        let mut resume = None;
         if let Some(id) = self.active_tab
             && let Some(info) = &self.info
         {
-            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                 self.page = tab.page.clamp(0, info.pages - 1);
                 self.fit = tab.fit;
+                self.history = std::mem::take(&mut tab.history);
+                self.pending_place = tab.pending_place.take();
                 self.zoom = tab.zoom;
                 self.continuous = tab.continuous;
                 self.restored_scroll = Some(tab.scroll);
+                self.page_view = tab.view;
             } else {
-                if info.dirty && info.path.is_none() {
+                if info.dirty && info.path.is_none() && info.access.edit {
                     self.editing = true;
                     self.page_tools_open = false;
                     self.panel = Panel::Pages;
+                }
+                self.continuous = self.default_continuous;
+                if let Some(path) = &info.path {
+                    resume = self.library.opened(path);
                 }
                 self.tabs.push(Tab {
                     id,
                     title: document_title(info).to_owned(),
                     dirty: info.dirty,
                     page: 0,
-                    fit: true,
+                    fit: Fit::Page,
+                    history: History::default(),
+                    pending_place: None,
                     zoom: 1.0,
                     scroll: Vec2::ZERO,
+                    view: None,
                     continuous: self.continuous,
                 });
             }
@@ -679,22 +801,40 @@ impl Reader {
         self.query.clear();
         self.reset_search();
         self.clear_rendering();
+        if let Some(mut place) = resume {
+            if self.force_view {
+                place.continuous = self.default_continuous;
+            }
+            self.restore_place(place);
+        }
     }
 
     fn clear_rendering(&mut self) {
+        self.invalidate_rendering(pdf::Refresh::Layout);
+    }
+
+    fn invalidate_rendering(&mut self, refresh: pdf::Refresh) {
         self.menu_annotation = None;
         self.object_tool = Default::default();
         self.selected_annotation = None;
         self.annotation_drag = None;
-        self.page_text.clear();
+        if let pdf::Refresh::Annotated(page) = refresh {
+            self.page_text.remove(&page);
+            self.textures.retain(|key, _| key.page != page);
+        } else {
+            self.page_text.clear();
+            self.textures.clear();
+        }
+        if matches!(refresh, pdf::Refresh::Layout | pdf::Refresh::Navigate(_)) {
+            self.page_sizes.clear();
+            self.strip = None;
+            self.pending_sizes = false;
+        }
         self.pending_text = None;
-        self.page_sizes.clear();
-        self.strip = None;
         self.zoom_render_at = 0.0;
-        self.pending_sizes = false;
+        self.selecting = None;
         self.selection = None;
         self.search_marks.clear();
-        self.textures.clear();
         self.pending.clear();
         self.failed.clear();
     }
@@ -708,6 +848,12 @@ impl Reader {
     }
 
     fn navigate(&mut self, page: i32) {
+        if (0..self.count()).contains(&page) && (page != self.page || self.find.reveal) {
+            self.remember_jump();
+        }
+        self.pending_place = None;
+        self.restored_scroll = None;
+        self.selection = None;
         self.focus_page(page);
         self.reset_scroll = true;
         self.set_tool(if self.redactions.is_some() {
@@ -724,7 +870,9 @@ impl Reader {
         let page = page.clamp(0, last);
         if page != self.page {
             self.page = page;
-            self.selection = None;
+            if !self.continuous || !self.selection.is_some_and(|s| s.pages().contains(&page)) {
+                self.selection = None;
+            }
             self.menu_annotation = None;
             self.object_tool = Default::default();
             self.selected_annotation = None;
@@ -764,17 +912,23 @@ impl Reader {
         }
         let current = self.info.as_ref().and_then(|info| info.path.clone());
         let path = if as_new || current.is_none() {
-            rfd::FileDialog::new()
-                .add_filter("PDF", &["pdf"])
-                .set_file_name(current.as_deref().map_or("RDF.pdf", file_name))
-                .save_file()
-                .map(|path| {
-                    if path.extension().is_none() {
-                        path.with_extension("pdf")
-                    } else {
-                        path
-                    }
-                })
+            let mut dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf"]);
+            if let Some(recovered) = self.info.as_ref().and_then(|i| i.recovered.as_ref()) {
+                let (folder, name) = recovered.suggested_copy();
+                if let Some(folder) = folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                dialog = dialog.set_file_name(name);
+            } else {
+                dialog = dialog.set_file_name(current.as_deref().map_or("RDF.pdf", file_name));
+            }
+            dialog.save_file().map(|path| {
+                if path.extension().is_none() {
+                    path.with_extension("pdf")
+                } else {
+                    path
+                }
+            })
         } else {
             current
         };
@@ -894,6 +1048,9 @@ impl Reader {
                 .memory(|m| m.focused())
                 .is_some_and(|id| TextEdit::load_state(ctx, id).is_some());
         if !typing && !Popup::is_any_open(ctx) {
+            if self.navigation_keys(ctx) {
+                return;
+            }
             if self.tool == PageTool::Field
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Insert))
             {
@@ -914,10 +1071,13 @@ impl Reader {
             if key(Key::A) {
                 self.set_tool(PageTool::Select);
                 self.selection = self.active_text().and_then(|page| {
-                    Some(Selection {
-                        anchor: page.glyphs.iter().position(|g| g.bounds.is_some())?,
-                        end: page.glyphs.iter().rposition(|g| g.bounds.is_some())?,
-                    })
+                    Some(TextSpan::single(
+                        self.page,
+                        Selection {
+                            anchor: page.glyphs.iter().position(|g| g.bounds.is_some())?,
+                            end: page.glyphs.iter().rposition(|g| g.bounds.is_some())?,
+                        },
+                    ))
                 });
                 if self.selection.is_none() {
                     self.report_no_text();
@@ -1053,6 +1213,9 @@ impl Reader {
                             self.save(false);
                         }
                         ui.menu_button("檔案", |ui| {
+                            self.library_button(ui, true);
+                            self.recovery_button(ui, true);
+                            ui.separator();
                             if ui
                                 .add_enabled(!self.busy, button("新增空白 PDF"))
                                 .on_hover_text("Ctrl+N")
@@ -1102,6 +1265,10 @@ impl Reader {
                         }
                         self.tools_menu(ui);
                     }
+                    if self.count() == 0 {
+                        self.library_button(ui, false);
+                        self.recovery_button(ui, false);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("外觀", |ui| {
                             for (theme, label) in appearance::CHOICES {
@@ -1145,6 +1312,11 @@ impl Reader {
                                 Panel::Hidden
                             };
                         }
+                        let show_history = ui.available_width() > 735. && self.redactions.is_none();
+                        if show_history {
+                            ui.separator();
+                            self.travel_buttons(ui, false);
+                        }
                         ui.separator();
                         if ui.add_enabled(self.page > 0, button("上一頁")).clicked() {
                             self.navigate(self.page - 1);
@@ -1173,13 +1345,24 @@ impl Reader {
                             self.zoom_step *= 1.25;
                         }
                         if ui
-                            .selectable_label(self.fit, "全頁")
+                            .selectable_label(self.fit == Fit::Page, "全頁")
                             .on_hover_text("配合視窗顯示全頁")
                             .clicked()
                         {
                             self.fit_page();
                         }
+                        if ui
+                            .selectable_label(self.fit == Fit::Width, "頁寬")
+                            .on_hover_text("配合視窗寬度 · Ctrl+2")
+                            .clicked()
+                        {
+                            self.fit_width();
+                        }
                         ui.menu_button("檢視", |ui| {
+                            if !show_history && self.redactions.is_none() {
+                                self.travel_buttons(ui, true);
+                                ui.separator();
+                            }
                             if ui
                                 .add_enabled(
                                     self.has_fields() && !self.busy,
@@ -1199,7 +1382,7 @@ impl Reader {
                                     .selectable_value(&mut self.continuous, true, "連續捲動")
                                     .changed()
                             {
-                                self.reset_scroll = true;
+                                self.reset_scroll = self.page_view.is_none();
                                 self.restored_scroll = None;
                                 ui.close();
                             }
@@ -1246,7 +1429,10 @@ impl Reader {
                             } else {
                                 (tab.title.as_str(), tab.dirty)
                             };
-                            let label = if dirty {
+                            let warning = self.recovery.warning(tab.id).filter(|_| dirty);
+                            let label = if warning.is_some() {
+                                format!("! 暫存失敗 · {title}")
+                            } else if dirty {
                                 format!("● {title}")
                             } else {
                                 title.to_owned()
@@ -1257,11 +1443,15 @@ impl Reader {
                                         vec2(166.0, 25.0),
                                         Button::selectable(active, label).truncate(),
                                     )
-                                    .on_hover_text(if dirty {
-                                        format!("{title} · 未儲存")
-                                    } else {
-                                        title.to_owned()
-                                    })
+                                    .on_hover_text(
+                                        if let Some(warning) = warning {
+                                            warning.to_owned()
+                                        } else if dirty {
+                                            format!("{title} · 未儲存")
+                                        } else {
+                                            title.to_owned()
+                                        },
+                                    )
                                 })
                                 .inner;
                             if response.clicked() && !active {
@@ -1288,13 +1478,17 @@ impl Reader {
     }
 
     fn fit_page(&mut self) {
-        self.fit = true;
+        self.fit = Fit::Page;
+        self.pending_place = None;
+        self.restored_scroll = None;
+        self.zoom_step = 1.;
         self.zoom = 1.0;
         self.reset_scroll = true;
     }
 
     fn footer(&mut self, ctx: &Context) {
-        if self.info.is_none() && !self.busy && self.error.is_none() {
+        let modal_status = self.recovery.showing || self.library.showing;
+        if self.info.is_none() && (modal_status || (!self.busy && self.error.is_none())) {
             return;
         }
         let colors = Palette::current(ctx);
@@ -1325,6 +1519,7 @@ impl Reader {
                             .on_hover_text("保留原始文件的密碼及權限");
                         ui.separator();
                     }
+                    self.backup_status(ui, colors);
                     #[cfg(windows)]
                     if self.offer_ocr() {
                         if ui
@@ -1340,6 +1535,7 @@ impl Reader {
                         ui.spinner();
                         ui.label("處理中");
                     } else if let Some(error) = &self.error
+                        && !modal_status
                         && self.draft.is_none()
                         && self.choice_draft.is_none()
                         && self.designer.draft.is_none()
@@ -1354,12 +1550,9 @@ impl Reader {
                     } else if let Some(info) = &self.info {
                         let name = document_title(info);
                         ui.add(Label::new(RichText::new(name).color(colors.muted)).truncate());
-                        if info.dirty {
-                            ui.label(RichText::new("未儲存").color(colors.accent));
-                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.info.is_some() && !self.fit {
+                        if self.info.is_some() && self.fit == Fit::Manual {
                             ui.label(
                                 RichText::new(format!("{:.0}%", self.zoom * 100.0))
                                     .color(colors.muted),
@@ -1614,6 +1807,35 @@ impl Reader {
         next.filter(|_| !self.pending.iter().any(|key| key.width == THUMB_WIDTH))
     }
 
+    fn layout_offset(&mut self, bounds: Rect, viewport: Vec2, start: Vec2) -> Option<Vec2> {
+        let saved = self.restored_scroll.take();
+        if let Some(place) = self.pending_place.take() {
+            self.reset_scroll = false;
+            return Some(place.offset(bounds, viewport));
+        }
+        if std::mem::take(&mut self.reset_scroll) && saved.is_none() {
+            return Some(start);
+        }
+        let next = PageView {
+            index: self.page,
+            bounds,
+            viewport,
+        };
+        if let Some(previous) = self.page_view.filter(|v| v.index == self.page) {
+            if previous.bounds != bounds || previous.viewport != viewport {
+                let old_offset = saved.unwrap_or(self.scroll_offset);
+                if self.fit == Fit::Width && (old_offset.y - previous.bounds.top() + 20.).abs() < 2.
+                {
+                    return Some(start);
+                }
+                return Some(next.adjusted(previous, saved.unwrap_or(self.scroll_offset)));
+            }
+        } else if self.page_view.is_none() && saved.is_none() {
+            return Some(start);
+        }
+        saved
+    }
+
     fn canvas(&mut self, ctx: &Context) {
         let colors = Palette::current(ctx);
         CentralPanel::default()
@@ -1629,6 +1851,15 @@ impl Reader {
                     return;
                 }
                 self.queue_text(self.page);
+                // Using the fallback aspect even once changes the restored
+                // scroll offset on every single-page reopen.
+                if self.pending_place.is_some()
+                    && self.pending_text.is_some()
+                    && !self.page_text.contains_key(&self.page)
+                {
+                    ui.centered_and_justified(|ui| ui.spinner());
+                    return;
+                }
                 let available = (viewport.size() - vec2(40.0, 38.0)).max(vec2(80.0, 80.0));
                 let aspect = self
                     .active_text()
@@ -1642,22 +1873,22 @@ impl Reader {
                     })
                     .unwrap_or(0.707);
                 let fitting = available.x.min(available.y * aspect).max(80.0);
-                let previous_width = if self.fit {
-                    fitting
-                } else {
-                    fitting * self.zoom
+                let previous_width = match self.fit {
+                    Fit::Page => fitting,
+                    Fit::Width => available.x,
+                    Fit::Manual => fitting * self.zoom,
                 };
                 let (gesture, pointer) = self.canvas_gesture(ctx, viewport);
                 let step = std::mem::replace(&mut self.zoom_step, 1.0);
                 let factor = step * gesture;
-                let mut offset = self
-                    .restored_scroll
-                    .take()
-                    .or(self.reset_scroll.then_some(Vec2::ZERO));
-                self.reset_scroll = false;
+                let prior = Rect::from_min_size(
+                    page_origin(viewport.width(), previous_width).to_pos2(),
+                    vec2(previous_width, previous_width / aspect),
+                );
+                let mut offset = self.layout_offset(prior, viewport.size(), Vec2::ZERO);
                 if factor.is_finite() && factor > 0.0 && factor != 1.0 {
-                    let before = if self.fit { 1.0 } else { self.zoom };
-                    self.fit = false;
+                    let before = previous_width / fitting;
+                    self.fit = Fit::Manual;
                     self.zoom = (before * factor).clamp(0.25, 8.0);
                     let old_size = vec2(previous_width, previous_width / aspect);
                     let new_size = vec2(fitting * self.zoom, fitting * self.zoom / aspect);
@@ -1670,10 +1901,10 @@ impl Reader {
                         anchor,
                     ));
                 }
-                let width = if self.fit {
-                    fitting
-                } else {
+                let width = if self.fit == Fit::Manual {
                     fitting * self.zoom
+                } else {
+                    previous_width
                 };
                 let key = Render {
                     page: self.page,
@@ -1704,12 +1935,23 @@ impl Reader {
                         ui.interact(rect, ui.id().with("pdf-page"), Sense::click_and_drag());
                     self.paint_render(ui, rect, key, colors);
                     self.interact_page(ui, rect, &response);
-                    self.draw_selection(ui.painter(), rect, colors);
+                    self.track_selection(ui, viewport, rect, None);
+                    self.draw_selection(ui.painter(), self.page, rect, colors);
                     self.draw_page_cursor(ui, self.page, rect, &response);
                     self.form_controls(ui, self.page, rect, colors);
                 });
                 self.scroll_offset = view.state.offset;
+                self.page_view = Some(PageView {
+                    index: self.page,
+                    bounds: Rect::from_min_size(origin, size),
+                    viewport: viewport.size(),
+                });
             });
+        // Wait until the source viewport has published its final scroll offset.
+        if let Some(target) = self.pending_link.take() {
+            self.follow_link(target);
+            ctx.request_repaint();
+        }
     }
 
     fn report_no_text(&mut self) {
@@ -1736,21 +1978,35 @@ impl Reader {
 
         let ctx = ui.ctx().clone();
         let (gesture, anchor) = self.canvas_gesture(&ctx, viewport);
-        let old_zoom = if self.fit { 1.0 } else { self.zoom };
+        let old_zoom = if self.fit == Fit::Manual {
+            self.zoom
+        } else {
+            1.0
+        };
+        let fit_width = self.fit == Fit::Width;
         let old_strip = self
             .strip
             .take()
-            .filter(|layout| layout.matches(self.page_sizes.len(), viewport.size(), old_zoom))
-            .unwrap_or_else(|| PageStrip::new(&self.page_sizes, viewport.size(), old_zoom));
+            .filter(|layout| {
+                layout.matches(self.page_sizes.len(), viewport.size(), old_zoom)
+                    && layout.fit_width == fit_width
+            })
+            .unwrap_or_else(|| {
+                PageStrip::for_view(&self.page_sizes, viewport.size(), old_zoom, fit_width)
+            });
         let factor = std::mem::replace(&mut self.zoom_step, 1.0) * gesture;
-        let mut offset = self.restored_scroll.take().or_else(|| {
-            self.reset_scroll
-                .then(|| vec2(0.0, old_strip.page(self.page as usize).top() - 20.0))
-        });
-        self.reset_scroll = false;
+        let prior = old_strip.page(self.page as usize);
+        let mut offset = self.layout_offset(prior, viewport.size(), vec2(0., prior.top() - 20.));
         let strip = if factor.is_finite() && factor > 0.0 && factor != 1.0 {
-            self.fit = false;
-            self.zoom = (old_zoom * factor).clamp(0.25, 8.0);
+            let base = if fit_width {
+                let point = anchor.unwrap_or_else(|| viewport.center()) - viewport.min;
+                let page = old_strip.page_at(offset.unwrap_or(self.scroll_offset).y + point.y);
+                old_strip.page(page).width() / (self.page_sizes[page].x * old_strip.fitting)
+            } else {
+                old_zoom
+            };
+            self.fit = Fit::Manual;
+            self.zoom = (base * factor).clamp(0.25, 8.0);
             let strip = PageStrip::new(&self.page_sizes, viewport.size(), self.zoom);
             offset = Some(strip.anchored_offset(
                 &old_strip,
@@ -1771,6 +2027,7 @@ impl Reader {
             scroll = scroll.scroll_offset(offset);
         }
         let pixels_per_point = ctx.pixels_per_point();
+        let mut interacting_with_page = false;
         let view = scroll.show_viewport(ui, |ui, visible| {
             let (canvas, _) = ui.allocate_exact_size(strip.size, Sense::hover());
             self.queue_text(self.page);
@@ -1788,10 +2045,15 @@ impl Reader {
                     ui.id().with(("pdf-page", page)),
                     Sense::click_and_drag(),
                 );
+                // A scrollbar drag also holds a button. Only a gesture on the
+                // PDF itself (selection, pen, etc.) should pin the active page.
+                interacting_with_page |= response.is_pointer_button_down_on();
                 if !self.busy
                     && self.draft.is_none()
+                    && self.selecting.is_none()
                     && self.intent.is_none()
                     && (response.is_pointer_button_down_on()
+                        || response.clicked()
                         || response.clicked_by(PointerButton::Secondary))
                 {
                     self.focus_page(page);
@@ -1799,18 +2061,20 @@ impl Reader {
                 self.paint_render(ui, page_rect, key, colors);
                 if self.page == page {
                     self.interact_page(ui, page_rect, &response);
-                    self.draw_selection(ui.painter(), page_rect, colors);
                 }
+                self.draw_selection(ui.painter(), page, page_rect, colors);
                 self.draw_page_cursor(ui, page, page_rect, &response);
                 self.form_controls(ui, page, page_rect, colors);
             }
+            self.track_selection(ui, viewport, canvas, Some(&strip));
         });
         let scrolled = (view.state.offset.y - self.scroll_offset.y).abs() > 0.5;
         if offset.is_none()
             && scrolled
             && !self.busy
             && self.draft.is_none()
-            && !ctx.input(|input| input.pointer.any_down())
+            && self.selecting.is_none()
+            && !interacting_with_page
         {
             self.focus_page(
                 strip.page_at(view.state.offset.y + view.inner_rect.height() * 0.25) as i32,
@@ -1821,6 +2085,11 @@ impl Reader {
             Rect::from_min_size(self.scroll_offset.to_pos2(), view.inner_rect.size()).expand(160.0),
         );
         self.retain_nearby(recently_visible);
+        self.page_view = Some(PageView {
+            index: self.page,
+            bounds: strip.page(self.page as usize),
+            viewport: viewport.size(),
+        });
         self.strip = Some(strip);
     }
 
@@ -1850,6 +2119,9 @@ impl Reader {
 
     fn canvas_blocked(&self, ctx: &Context) -> bool {
         self.intent.is_some()
+            || self.recovery.showing
+            || self.library.showing
+            || self.website.is_some()
             || self.tools.modal()
             || self.paper_dialog.is_some()
             || self.redaction_modal()
@@ -1924,6 +2196,7 @@ impl Reader {
                 && !self.busy
                 && self.find.running.is_none()
                 && self.results.is_none()
+                && !self.find.stopped
                 && self.access().copy
         });
         if tab != self.preparing_tab {
@@ -1939,7 +2212,9 @@ impl Reader {
             && self.panel == Panel::Search
             && !self.query.trim().is_empty()
         {
+            let resume = self.find.resume.take();
             self.begin_search(false);
+            self.find.resume = resume;
         }
     }
 
@@ -1957,6 +2232,7 @@ impl Reader {
     }
 
     fn set_tool(&mut self, tool: PageTool) {
+        self.selecting = None;
         self.tool = tool;
         if tool != PageTool::Field {
             self.designer = Default::default();
@@ -1980,44 +2256,17 @@ impl Reader {
         });
     }
 
-    fn copy_selection(&mut self, ctx: &Context) {
-        if !self.access().copy {
-            self.error = Some("此文件禁止複製內容".into());
-            return;
-        }
-        if let (Some(selection), Some(layer)) = (self.selection, self.active_text()) {
-            let text = layer.copied_text(selection);
-            if !text.is_empty() {
-                ctx.copy_text(text);
-                self.status = "已複製所選文字".into();
-            }
-        }
-    }
-
-    fn mark_selection(&mut self, kind: Markup) {
-        if self.access().edit
-            && !self.busy
-            && let (Some(selection), Some(layer)) = (self.selection, self.active_text())
-            && layer.highlights(selection).next().is_some()
-        {
-            self.set_tool(PageTool::Select);
-            self.request(Request::Edit(
-                self.page,
-                Edit::Review(Review::Text(kind, selection)),
-            ));
-        }
-    }
-
     fn draw_page_cursor(&self, ui: &Ui, page: i32, rect: Rect, response: &Response) {
         let ctx = ui.ctx();
         if self.canvas_blocked(ctx) || !ui.input(|input| input.focused) {
             return;
         }
-        let dragging = response.dragged_by(PointerButton::Primary);
+        let dragging = self.selecting.is_some() || response.dragged_by(PointerButton::Primary);
         let Some(point) = response.hover_pos().or_else(|| {
             if dragging {
                 response
                     .interact_pointer_pos()
+                    .or_else(|| ui.input(|i| i.pointer.interact_pos()))
                     .filter(|point| rect.intersect(ui.clip_rect()).contains(*point))
             } else {
                 None
@@ -2081,6 +2330,34 @@ impl Reader {
                     }
                     FormValue::Text { .. } => PageCursor::Text,
                 }
+            } else if !dragging && let Some(link) = layer.links.iter().find(|l| l.hit(position)) {
+                let label = match &link.target {
+                    LinkTarget::Page { page, .. } => format!("前往第 {} 頁", page + 1),
+                    LinkTarget::Web(url) => {
+                        format!("檢視連結 · {}", url.origin().ascii_serialization())
+                    }
+                    LinkTarget::Unsupported => "不支援此連結類型".to_owned(),
+                };
+                response.clone().on_hover_text_at_pointer(label);
+                if matches!(link.target, LinkTarget::Unsupported) {
+                    PageCursor::Arrow
+                } else {
+                    let area = link
+                        .quads
+                        .iter()
+                        .copied()
+                        .find(|r| r.contains(position))
+                        .unwrap_or(link.bounds);
+                    let y = rect.top() + rect.height() * area.bottom();
+                    let range = area.x_range();
+                    ui.painter().hline(
+                        (rect.left() + range.min * rect.width())
+                            ..=(rect.left() + range.max * rect.width()),
+                        y,
+                        Stroke::new(1.5_f32, Color32::from_rgb(37, 99, 215)),
+                    );
+                    PageCursor::Hand
+                }
             } else if layer.nearest(position, rect.size(), 5.0).is_some() {
                 PageCursor::Text
             } else {
@@ -2135,7 +2412,7 @@ impl Reader {
             }
             if response.drag_stopped_by(PointerButton::Primary) && self.ink_points.len() > 1 {
                 let points = std::mem::take(&mut self.ink_points);
-                self.request(Request::Edit(self.page, Edit::Ink(points)));
+                self.request(Request::Edit(self.page, Edit::Ink(points, self.paint.ink)));
             }
             return;
         }
@@ -2162,7 +2439,9 @@ impl Reader {
                 }
                 let edit = match self.tool {
                     PageTool::Crop => Edit::Crop(area),
-                    PageTool::Shape(shape) => Edit::Review(Review::Shape(shape, area)),
+                    PageTool::Shape(shape) => {
+                        Edit::Review(Review::Shape(shape, area), self.paint.shape(shape))
+                    }
                     _ => return,
                 };
                 self.set_tool(PageTool::Select);
@@ -2226,37 +2505,21 @@ impl Reader {
             let press = ui
                 .input(|input| input.pointer.press_origin())
                 .map(|point| normalized_position(rect, point));
-            self.selection = self
-                .active_text()
-                .zip(press)
-                .and_then(|(layer, point)| layer.nearest(point, rect.size(), 20.0))
-                .map(|anchor| Selection {
-                    anchor,
-                    end: anchor,
-                });
-            if self
-                .active_text()
-                .is_some_and(|layer| layer.glyphs.iter().all(|glyph| glyph.bounds.is_none()))
-            {
-                self.report_no_text();
-            }
+            self.begin_selection(press, rect.size());
         }
-        if (response.dragged_by(PointerButton::Primary)
-            || response.drag_stopped_by(PointerButton::Primary))
-            && let (Some(selection), Some(layer), Some(point)) =
-                (self.selection, self.active_text(), point)
-            && let Some(end) = layer.nearest(point, rect.size(), f32::INFINITY)
-        {
-            self.selection = Some(Selection { end, ..selection });
-        }
-        if let PageTool::Markup(kind) = self.tool {
-            if response.drag_stopped_by(PointerButton::Primary)
-                && ui.input(|i| i.pointer.button_released(PointerButton::Primary))
-            {
-                self.mark_selection(kind);
-            } else if response.clicked() {
+        if matches!(self.tool, PageTool::Markup(_)) {
+            if response.clicked() {
                 self.selection = None;
             }
+            return;
+        }
+        if response.clicked()
+            && !response.double_clicked()
+            && self.selecting.is_none()
+            && let Some(point) = point
+            && let Some(link) = self.link_at(point)
+        {
+            self.pending_link = Some(link.target.clone());
             return;
         }
         if response.double_clicked()
@@ -2268,7 +2531,7 @@ impl Reader {
                 self.selection = self.active_text().and_then(|layer| {
                     layer
                         .nearest(point, rect.size(), 10.0)
-                        .map(|index| layer.word(index))
+                        .map(|index| TextSpan::single(self.page, layer.word(index)))
                 });
             }
         } else if response.clicked() {
@@ -2298,12 +2561,7 @@ impl Reader {
                 ui.close();
             }
             if self.selection.is_some() && self.access().edit {
-                for (kind, name) in editor::MARKUP_TOOLS {
-                    if ui.button(name).clicked() {
-                        self.mark_selection(kind);
-                        ui.close();
-                    }
-                }
+                self.markup_menu(ui);
             }
             if let Some((index, movable)) = self.menu_annotation {
                 ui.separator();
@@ -2590,14 +2848,18 @@ impl Reader {
         self.local_font = false;
     }
 
-    fn draw_selection(&self, painter: &Painter, page: Rect, colors: Palette) {
+    fn draw_selection(&self, painter: &Painter, index: i32, page: Rect, colors: Palette) {
+        let active = index == self.page;
+        if !active && !self.selection.is_some_and(|s| s.pages().contains(&index)) {
+            return;
+        }
         if self.tool == PageTool::Field {
             self.draw_design(painter, page, colors);
         }
         if self.tool == PageTool::Object {
             self.draw_objects(painter, page, colors);
         }
-        if let Some(layer) = self.active_text() {
+        if let Some(layer) = self.page_text.get(&index).and_then(Option::as_ref) {
             let paint = |range, tint| {
                 let map = |p: Pos2| page.min + p.to_vec2() * page.size();
                 for area in layer.highlight_shapes(range) {
@@ -2617,26 +2879,56 @@ impl Reader {
                     }
                 }
             };
-            let search_tint = Color32::from_rgba_unmultiplied(245, 161, 30, 100);
-            let active = self.current_hit();
-            for (i, &range) in self.search_marks.iter().enumerate() {
-                if Some(i) == active {
-                    paint(range, Color32::from_rgba_unmultiplied(255, 117, 18, 145));
-                    if let Some(bounds) = layer.highlights(range).reduce(Rect::union) {
-                        painter.with_clip_rect(page).rect_stroke(
-                            annotation_pixels(page, bounds).expand(2.),
-                            2.,
-                            Stroke::new(1.4_f32, Color32::from_rgb(189, 72, 0)),
-                            StrokeKind::Outside,
-                        );
+            if active {
+                let search_tint = Color32::from_rgba_unmultiplied(245, 161, 30, 100);
+                let active = self.current_hit();
+                for (i, &range) in self.search_marks.iter().enumerate() {
+                    if Some(i) == active {
+                        paint(range, Color32::from_rgba_unmultiplied(255, 117, 18, 145));
+                        if let Some(bounds) = layer.highlights(range).reduce(Rect::union) {
+                            painter.with_clip_rect(page).rect_stroke(
+                                annotation_pixels(page, bounds).expand(2.),
+                                2.,
+                                Stroke::new(1.4_f32, Color32::from_rgb(189, 72, 0)),
+                                StrokeKind::Outside,
+                            );
+                        }
+                    } else {
+                        paint(range, search_tint);
                     }
-                } else {
-                    paint(range, search_tint);
                 }
             }
-            if let Some(selection) = self.selection {
-                paint(selection, Color32::from_rgba_unmultiplied(37, 100, 240, 95));
+            if let Some(selection) = self.selection.and_then(|span| span.on_page(index, layer)) {
+                if let PageTool::Markup(kind) = self.tool {
+                    let [r, g, b] = self.paint.markup(kind);
+                    if kind == Markup::Highlight {
+                        paint(selection, Color32::from_rgba_unmultiplied(r, g, b, 128));
+                    } else {
+                        let map = |p: Pos2| page.min + p.to_vec2() * page.size();
+                        let ratio = if kind == Markup::Underline { 0.94 } else { 0.5 };
+                        for area in layer.highlight_shapes(selection) {
+                            let [a, bottom_right] = match area {
+                                TextHighlight::Straight(rect) => {
+                                    let y = egui::lerp(rect.y_range(), ratio);
+                                    [pos2(rect.left(), y), pos2(rect.right(), y)]
+                                }
+                                TextHighlight::Tilted([a, b, c, d]) => {
+                                    [a.lerp(c, ratio), b.lerp(d, ratio)]
+                                }
+                            };
+                            painter.with_clip_rect(page).line_segment(
+                                [map(a), map(bottom_right)],
+                                Stroke::new(1.7_f32, paint::rgb(self.paint.markup(kind))),
+                            );
+                        }
+                    }
+                } else {
+                    paint(selection, Color32::from_rgba_unmultiplied(37, 100, 240, 95));
+                }
             }
+        }
+        if !active {
+            return;
         }
         if self.ink_points.len() > 1 {
             painter.add(Shape::line(
@@ -2644,7 +2936,7 @@ impl Reader {
                     .iter()
                     .map(|point| page.min + point.to_vec2() * page.size())
                     .collect(),
-                Stroke::new(2.0_f32, Color32::from_rgb(0, 76, 190)),
+                Stroke::new(2.0_f32, paint::rgb(self.paint.ink)),
             ));
         }
         if let Some(mark) = self.selected_mark()
@@ -2692,6 +2984,7 @@ impl Reader {
                 Stroke::new(2.0_f32, accent),
                 StrokeKind::Outside,
             );
+            let preview = mark.color.map(paint::rgb).unwrap_or(accent);
             if let AnnotationGeometry::Ink(strokes) = geometry {
                 if ghost.is_some() {
                     let offset = (target.min - mark.bounds.min) * page.size();
@@ -2703,11 +2996,11 @@ impl Reader {
                             painter.circle_filled(
                                 page.min + dot.to_vec2() * page.size() + offset,
                                 2.0,
-                                accent,
+                                preview,
                             );
                         } else {
                             painter
-                                .add(Shape::line(points.collect(), Stroke::new(2.0_f32, accent)));
+                                .add(Shape::line(points.collect(), Stroke::new(2.0_f32, preview)));
                         }
                     }
                 }
@@ -2716,7 +3009,7 @@ impl Reader {
                     painter.add(Shape::ellipse_stroke(
                         bounds.center(),
                         bounds.size() * 0.5,
-                        Stroke::new(1.0_f32, accent),
+                        Stroke::new(1.0_f32, preview),
                     ));
                 }
                 for corner in SHAPE_CORNERS {
@@ -2741,8 +3034,15 @@ impl Reader {
                 painter.add(Shape::ellipse_stroke(
                     pixels.center(),
                     pixels.size() * 0.5,
-                    Stroke::new(2.0_f32, colors.accent),
+                    Stroke::new(2.0_f32, paint::rgb(self.paint.ellipse)),
                 ));
+            } else if self.tool == PageTool::Shape(Outline::Rectangle) {
+                painter.rect_stroke(
+                    pixels,
+                    0.,
+                    Stroke::new(2.0_f32, paint::rgb(self.paint.rect)),
+                    StrokeKind::Inside,
+                );
             } else {
                 painter.rect_filled(
                     pixels,
@@ -2806,6 +3106,18 @@ impl Reader {
     }
 
     fn dialogs(&mut self, ctx: &Context) {
+        if self.recovery.showing && !self.tools.modal() {
+            self.recovery_dialog(ctx);
+            return;
+        }
+        if self.library.showing {
+            self.library_dialog(ctx);
+            return;
+        }
+        if self.website.is_some() {
+            self.website_dialog(ctx);
+            return;
+        }
         if self.replacement.preview.is_some() && self.tools.job.is_none() {
             self.replace_dialog(ctx);
             return;
@@ -2944,8 +3256,8 @@ impl Reader {
                     reflow = settings.enabled;
                     multiline = reflow;
                 }
-                let submit_shortcut = multiline
-                    && !self.busy
+                let submit_shortcut = !self.busy
+                    && !Popup::is_any_open(ctx)
                     && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
                 let entry = if multiline {
                     ScrollArea::vertical()
@@ -2984,45 +3296,23 @@ impl Reader {
                         )
                         .labelled_by(label.id);
                         ui.toggle_value(&mut self.text_style.bold, "粗體");
-                        ui.separator();
-                        for (name, rgb) in [
-                            ("黑色", [0, 0, 0]),
-                            ("藍色", [17, 68, 166]),
-                            ("紅色", [180, 37, 46]),
-                            ("綠色", [0, 111, 90]),
-                        ] {
-                            let selected = self.text_style.color == rgb;
-                            let button = Button::new("")
-                                .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-                                .stroke(Stroke::new(
-                                    if selected { 2.5_f32 } else { 1.0_f32 },
-                                    if selected {
-                                        colors.accent
-                                    } else {
-                                        colors.border
-                                    },
-                                ))
-                                .corner_radius(13.0)
-                                .min_size(Vec2::splat(26.0));
-                            let response = ui.add(button).on_hover_text(name);
-                            response.widget_info(|| {
-                                WidgetInfo::selected(WidgetType::Button, !self.busy, selected, name)
-                            });
-                            if selected {
-                                let center = response.rect.center();
-                                ui.painter().line(
-                                    vec![
-                                        center + vec2(-5., 0.),
-                                        center + vec2(-1., 4.),
-                                        center + vec2(6., -4.),
-                                    ],
-                                    Stroke::new(2.0_f32, Color32::WHITE),
-                                );
-                            }
-                            if response.clicked() {
-                                self.text_style.color = rgb;
-                            }
-                        }
+                    });
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        paint::choose(
+                            ui,
+                            "文字顏色",
+                            paint::Swatches::Text,
+                            &mut self.text_style.color,
+                        );
+                    });
+                } else if matches!(draft.target, TextTarget::NewComment(_)) {
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        paint::choose(
+                            ui,
+                            "註解顏色",
+                            paint::Swatches::Marker,
+                            &mut self.paint.note,
+                        );
                     });
                 } else if let TextTarget::Replace { paragraph, .. } = &mut draft.target {
                     changed |=
@@ -3110,6 +3400,7 @@ impl Reader {
                         text,
                     },
                     TextTarget::NewComment(position) => Edit::Comment {
+                        color: self.paint.note,
                         position: *position,
                         text,
                     },
@@ -3171,6 +3462,9 @@ impl Reader {
                 ui.heading("儲存對文件的變更？");
                 if let Some(info) = &self.info {
                     ui.label(document_title(info));
+                    if info.recovered.is_some() {
+                        ui.label("請另存新檔。放棄變更會一併刪除復原副本。");
+                    }
                 }
                 ui.horizontal(|ui| {
                     if ui.add(primary("儲存", Palette::current(ctx))).clicked() && self.save(false)
@@ -3273,6 +3567,8 @@ fn zoom_scroll_offset(
 
 impl eframe::App for Reader {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.save_positions();
+        self.save_colors(storage);
         if self.theme_changed && self.capture.is_none() {
             storage.set_string(
                 appearance::STORAGE_KEY,
@@ -3285,9 +3581,17 @@ impl eframe::App for Reader {
         false
     }
 
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Resizable panels can leave a thin strip of clear colour between frames.
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
         if !self.busy
+            && !self.recovery.showing
+            && !self.library.showing
+            && self.website.is_none()
             && !self.tools.modal()
             && self.paper_dialog.is_none()
             && self.redactions.is_none()
@@ -3309,6 +3613,9 @@ impl eframe::App for Reader {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if !self.busy && self.intent.is_none() {
+                self.recovery.dismiss();
+                self.library.showing = false;
+                self.website = None;
                 self.paper_dialog = None;
                 if self.redactions.is_some() {
                     self.ask_discard(ctx, true);
@@ -3318,6 +3625,9 @@ impl eframe::App for Reader {
             }
         }
         if self.intent.is_none()
+            && !self.recovery.showing
+            && !self.library.showing
+            && self.website.is_none()
             && !self.tools.modal()
             && self.paper_dialog.is_none()
             && !self.redaction_modal()
@@ -3362,6 +3672,7 @@ impl eframe::App for Reader {
         }
         self.prepare_search();
         self.dialogs(ctx);
+        self.update_positions(ctx);
         self.capture(ctx);
     }
 }
@@ -3384,7 +3695,11 @@ fn file_name(path: &Path) -> &str {
 }
 
 fn document_title(info: &Info) -> &str {
-    info.path.as_deref().map_or("未命名 PDF", file_name)
+    info.path
+        .as_deref()
+        .map(file_name)
+        .or_else(|| info.recovered.as_ref().map(|r| r.title.as_str()))
+        .unwrap_or("未命名 PDF")
 }
 
 fn surface(color: Color32, padding: i8, border: Color32) -> Frame {
@@ -3529,6 +3844,8 @@ mod interaction_tests {
         let (_events, rx) = std::sync::mpsc::channel();
         let mut reader = Reader::with_worker(Launch::default(), ThemePreference::Light, tx, rx);
         reader.info = Some(Info {
+            backup: Default::default(),
+            recovered: None,
             path: None,
             pages: 1,
             dirty: false,
@@ -3537,6 +3854,8 @@ mod interaction_tests {
             access: Default::default(),
             outline: Vec::new(),
         });
+        // Supply the worker's page size response to the synthetic canvas.
+        reader.page_sizes = vec![vec2(600., 800.)];
         (reader, requests)
     }
 
@@ -3547,6 +3866,7 @@ mod interaction_tests {
         assert!(!reader.offer_ocr());
         let bounds = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         let mut layer = PageText {
+            links: Vec::new(),
             has_image: true,
             tilted: Vec::new(),
             size: vec2(600.0, 800.0),
@@ -3595,6 +3915,51 @@ mod interaction_tests {
         reader.panel = Panel::Search;
         reader.info.as_mut().unwrap().access.copy = false;
         reader.prepare_search();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn preview_waits_for_the_last_batch_and_honours_stop() {
+        let (mut reader, requests) = reader();
+        reader.active_tab = Some(7);
+        reader.info.as_mut().unwrap().pages = 3;
+        reader.query = "Monday".into();
+        reader.open_replace();
+        reader.start_review();
+        let Request::Search(mut q) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        let hit = |page| Match {
+            page,
+            count: 2,
+            excerpt: "Monday / Monday".into(),
+        };
+        q.next = Some(1);
+        reader.receive_matches(q.clone(), vec![hit(0)]);
+        assert!(requests.try_recv().is_err());
+        assert!(reader.find.review);
+        reader.stop_search();
+        assert!(q.job.cancelled());
+        reader.prepare_search();
+        q.next = None;
+        reader.receive_matches(q, vec![hit(2)]);
+        assert!(reader.results.is_none());
+        assert!(requests.try_recv().is_err());
+        reader.start_review();
+        let Request::Search(mut q) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        q.next = Some(1);
+        reader.receive_matches(q.clone(), vec![hit(0)]);
+        reader.step_match(false);
+        q.next = None;
+        reader.receive_matches(q, vec![hit(2)]);
+        let Request::ReviewReplacements(options, _) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(options.within, Some(1));
+        assert_eq!(options.pages, vec![(0, 2)]);
+        assert!(reader.busy && !reader.find.review);
         assert!(requests.try_recv().is_err());
     }
 
@@ -3663,7 +4028,10 @@ mod interaction_tests {
                     .unwrap();
             }
             events
-                .send(PdfEvent::Updated(reader.info.take().unwrap(), None))
+                .send(PdfEvent::Updated(
+                    reader.info.take().unwrap(),
+                    pdf::Refresh::Content,
+                ))
                 .unwrap();
             reader.process_events(&ctx);
             assert!(reader.results.is_none());
@@ -3703,9 +4071,42 @@ mod interaction_tests {
     }
 
     #[test]
+    fn adding_an_annotation_keeps_the_page_strip_and_neighbouring_frames() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        reader.info.as_mut().unwrap().pages = 2;
+        reader.page_sizes = vec![vec2(600., 800.); 2];
+        reader.strip = Some(PageStrip::new(&reader.page_sizes, TEST_VIEW, 1.));
+        let tex = ctx.load_texture(
+            "cached",
+            ColorImage::filled([2, 2], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        for page in [0, 1] {
+            reader.page_text.insert(page, None);
+            for width in [THUMB_WIDTH, 512] {
+                reader.textures.insert(Render { page, width }, tex.clone());
+            }
+        }
+        reader.set_tool(PageTool::Markup(Markup::Highlight));
+        reader.reset_after_edit(pdf::Refresh::Annotated(0));
+        assert!(reader.strip.is_some());
+        assert!(reader.tool == PageTool::Markup(Markup::Highlight));
+        assert_eq!(reader.page_sizes.len(), 2);
+        assert_eq!(reader.textures.len(), 2);
+        assert!(reader.textures.keys().all(|k| k.page == 1));
+        assert!(reader.page_text.contains_key(&1) && !reader.page_text.contains_key(&0));
+        reader.reset_after_edit(pdf::Refresh::Content);
+        assert!(reader.strip.is_some() && reader.textures.is_empty());
+        reader.reset_after_edit(pdf::Refresh::Layout);
+        assert!(reader.strip.is_none() && reader.page_sizes.is_empty());
+    }
+
+    #[test]
     fn adjacent_pages_survive_a_round_trip_but_never_a_revision_change() {
         let ctx = Context::default();
         let (mut reader, requests) = reader();
+        reader.continuous = false; // exercises the single page cache
         reader.info.as_mut().unwrap().pages = 7;
         let key = Render {
             page: 0,
@@ -3740,8 +4141,22 @@ mod interaction_tests {
                 ..Default::default()
             },
             |ctx| {
-                if reader.draft.is_none() && reader.designer.draft.is_none() {
+                if reader.website.is_none()
+                    && reader.draft.is_none()
+                    && reader.designer.draft.is_none()
+                {
                     reader.shortcuts(ctx);
+                }
+                if reader.page_sizes.len() != reader.count() as usize {
+                    reader.page_sizes = (0..reader.count())
+                        .map(|page| {
+                            reader
+                                .page_text
+                                .get(&page)
+                                .and_then(Option::as_ref)
+                                .map_or(vec2(600., 800.), |l| l.size)
+                        })
+                        .collect();
                 }
                 reader.canvas(ctx);
                 reader.dialogs(ctx);
@@ -3776,6 +4191,7 @@ mod interaction_tests {
         reader.page_text.insert(
             0,
             Some(PageText {
+                links: Vec::new(),
                 has_image: false,
                 tilted: Vec::new(),
                 size,
@@ -3887,6 +4303,7 @@ mod interaction_tests {
         reader.page_text.insert(
             0,
             Some(PageText {
+                links: Vec::new(),
                 has_image: false,
                 tilted: Vec::new(),
                 size: pdf_size,
@@ -3895,6 +4312,8 @@ mod interaction_tests {
                 objects: Vec::new(),
                 annotations: vec![
                     AnnotationMark {
+                        color: None,
+                        highlight: false,
                         index: 0,
                         bounds: square,
                         note: None,
@@ -3904,6 +4323,8 @@ mod interaction_tests {
                         geometry: Some(AnnotationGeometry::Rectangle),
                     },
                     AnnotationMark {
+                        color: None,
+                        highlight: false,
                         index: 1,
                         bounds: ink,
                         note: None,
@@ -3916,9 +4337,8 @@ mod interaction_tests {
                 fields: Vec::new(),
             }),
         );
-        let size = pdf_size * ((TEST_VIEW.y - 38.0) / pdf_size.y);
-        let point =
-            |local: Pos2| (page_origin(TEST_VIEW.x, size.x) + local.to_vec2() * size).to_pos2();
+        let rect = PageStrip::new(&reader.page_sizes, TEST_VIEW, 1.).page(0);
+        let point = |local: Pos2| rect.lerp_inside(local.to_vec2());
         let press = |reader: &mut Reader, at: Pos2, down| {
             frame(
                 reader,
@@ -3970,11 +4390,12 @@ mod interaction_tests {
                 if bounds.min.distance(square.min + move_by) < 0.001 && bounds.max.distance(square.max + move_by) < 0.001)
         );
         reader.busy = false;
+        reader.paint.ellipse = [112, 54, 220];
         reader.set_tool(PageTool::Shape(Outline::Ellipse));
         drag(&mut reader, square.min, square.max);
         assert!(
             matches!(requests.try_iter().find(|req|matches!(req,Request::Edit(..))),
-            Some(Request::Edit(0, Edit::Review(Review::Shape(Outline::Ellipse, bounds)))) if bounds.min.distance(square.min)<0.001)
+            Some(Request::Edit(0, Edit::Review(Review::Shape(Outline::Ellipse, bounds), color))) if bounds.min.distance(square.min)<0.001 && color==[112,54,220])
         );
         assert!(reader.selection.is_none());
     }
@@ -3993,6 +4414,7 @@ mod interaction_tests {
         reader.page_text.insert(
             0,
             Some(PageText {
+                links: Vec::new(),
                 has_image: false,
                 tilted: vec![],
                 size,
@@ -4102,6 +4524,7 @@ mod interaction_tests {
         reader.page_text.insert(
             0,
             Some(PageText {
+                links: Vec::new(),
                 has_image: false,
                 tilted: Vec::new(),
                 size: vec2(600.0, 800.0),
@@ -4191,6 +4614,7 @@ mod interaction_tests {
         let ctx = Context::default();
         reader.info.as_mut().unwrap().pages = 3;
         let layer = |index| PageText {
+            links: Vec::new(),
             has_image: false,
             tilted: Vec::new(),
             size: vec2(600.0, 800.0),
@@ -4275,6 +4699,8 @@ mod interaction_tests {
     fn switching_tabs_restores_view_and_quit_checks_inactive_changes() {
         let (mut reader, requests) = reader();
         let info = |name, dirty| Info {
+            backup: Default::default(),
+            recovered: None,
             path: Some(PathBuf::from(name)),
             pages: 5,
             dirty,
@@ -4286,7 +4712,7 @@ mod interaction_tests {
         let ctx = Context::default();
         reader.select_tab(Some((1, info("first.pdf", true))), None);
         reader.page = 2;
-        reader.fit = false;
+        reader.fit = Fit::Manual;
         reader.zoom = 2.0;
         reader.scroll_offset = vec2(12.0, 140.0);
         reader.select_tab(Some((2, info("second.pdf", false))), None);
@@ -4338,7 +4764,7 @@ mod interaction_tests {
                 },
             ],
         );
-        assert!(reader.fit);
+        assert_eq!(reader.fit, Fit::Page);
     }
 
     #[test]
@@ -4357,6 +4783,7 @@ mod interaction_tests {
         reader.page_text.insert(
             0,
             Some(PageText {
+                links: Vec::new(),
                 has_image: false,
                 tilted: Vec::new(),
                 size: pdf_size,
@@ -4400,11 +4827,369 @@ mod interaction_tests {
     }
 
     #[test]
+    fn dragging_the_scrollbar_keeps_the_active_page_in_sync() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        reader.info.as_mut().unwrap().pages = 5;
+        let start = pos2(TEST_VIEW.x - 4., 70.);
+        let end = pos2(TEST_VIEW.x - 4., 640.);
+        frame(&mut reader, &ctx, vec![]);
+        for _ in 0..10 {
+            frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(start)]);
+        }
+        frame(&mut reader, &ctx, vec![pointer(start, true)]);
+        frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut reader, &ctx, vec![]);
+        let anchor = reader.scroll_offset.y + 0.25 * TEST_VIEW.y;
+        let visible = reader.strip.as_ref().unwrap().page_at(anchor);
+        assert!(visible > 0);
+        assert_eq!(reader.page as usize, visible);
+        frame(&mut reader, &ctx, vec![pointer(end, false)]);
+        assert_eq!(reader.page as usize, visible);
+    }
+
+    #[test]
+    fn changing_the_sidebar_width_keeps_page_154_in_view() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        reader.info.as_mut().unwrap().pages = 270;
+        reader.page_sizes = vec![vec2(800., 600.); 270];
+        reader.navigate(153);
+        let draw = |reader: &mut Reader, width: f32| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 430.))),
+                    ..Default::default()
+                },
+                |ctx| reader.canvas(ctx),
+            );
+            let view = reader.page_view.unwrap();
+            let anchor = reader.scroll_offset.y + view.viewport.y * 0.25;
+            assert_eq!(reader.strip.as_ref().unwrap().page_at(anchor), 153);
+            (anchor - view.bounds.top()) / view.bounds.height()
+        };
+        let before = draw(&mut reader, 680.);
+        let during = draw(&mut reader, 330.);
+        let after = draw(&mut reader, 680.);
+        assert!((before - during).abs() < 0.003 && (before - after).abs() < 0.003);
+        assert_eq!(reader.page, 153);
+    }
+
+    #[test]
+    fn new_tabs_default_to_continuous_and_retain_a_per_tab_view_choice() {
+        let (mut reader, _requests) = reader();
+        let info = || Info {
+            pages: 4,
+            ..self::reader().0.info.unwrap()
+        };
+        reader.select_tab(Some((1, info())), None);
+        assert!(reader.continuous);
+        reader.continuous = false;
+        reader.page = 2;
+        reader.select_tab(Some((2, info())), None);
+        assert!(reader.continuous);
+        reader.select_tab(Some((1, info())), None);
+        assert!(!reader.continuous);
+        assert_eq!(reader.page, 2);
+    }
+
+    fn command(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            modifiers,
+            pressed: true,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn fit_width_preserves_per_tab_history_and_scrolling_does_not_add_stops() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        let info = || Info {
+            pages: 4,
+            ..self::reader().0.info.unwrap()
+        };
+        reader.select_tab(Some((1, info())), None);
+        reader.page_sizes = vec![
+            vec2(600., 800.),
+            vec2(800., 600.),
+            vec2(540., 920.),
+            vec2(600., 800.),
+        ];
+        frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::Num2, Modifiers::COMMAND)],
+        );
+        assert_eq!(reader.fit, Fit::Width);
+        for page in 0..4 {
+            let r = reader.strip.as_ref().unwrap().page(page);
+            assert!((r.width() - (TEST_VIEW.x - 40.)).abs() < 0.05);
+        }
+        reader.restored_scroll = Some(vec2(0., 274.));
+        frame(&mut reader, &ctx, vec![]);
+        let start = reader.current_place();
+        assert!(start.y > 0.2);
+        reader.navigate(2);
+        frame(&mut reader, &ctx, vec![]);
+        reader.zoom_step = 1.2;
+        frame(&mut reader, &ctx, vec![]);
+        let dest = reader.current_place();
+        assert_eq!(dest.fit, Fit::Manual);
+        reader.select_tab(Some((2, info())), None);
+        reader.travel(true);
+        assert_eq!(reader.fit, Fit::Page);
+        reader.select_tab(Some((1, info())), None);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::ArrowLeft, Modifiers::ALT)],
+        );
+        assert_eq!(reader.page, 0);
+        assert_eq!(reader.fit, Fit::Width);
+        assert!((reader.current_place().y - start.y).abs() < 0.003);
+        let returned = reader.current_place();
+        reader.travel(true);
+        assert_eq!(reader.current_place(), returned);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::ArrowRight, Modifiers::ALT)],
+        );
+        assert_eq!(reader.page, 2);
+        assert_eq!(reader.fit, Fit::Manual);
+        assert_eq!(reader.zoom, dest.zoom);
+        reader.travel(true);
+        reader.navigate(3);
+        reader.travel(false);
+        assert_eq!(reader.page, 3);
+        reader.continuous = false;
+        reader.fit_width();
+        frame(&mut reader, &ctx, vec![]);
+        assert_eq!(reader.page_view.unwrap().bounds.width(), TEST_VIEW.x - 40.);
+    }
+
+    #[test]
+    fn reopened_view_is_clamped_and_explicit_mode_wins() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("短版.pdf");
+        let load = || library::Library::load(Some(temp.path()));
+        let info = |pages| Info {
+            pages,
+            path: Some(path.clone()),
+            ..self::reader().0.info.unwrap()
+        };
+        let mut first = reader().0;
+        first.library = load();
+        first.select_tab(Some((1, info(3))), None);
+        first.restore_place(Place {
+            page: 2,
+            continuous: false,
+            fit: Fit::Width,
+            zoom: 1.,
+            x: 0.5,
+            y: 0.43,
+        });
+        first.save_positions();
+        let mut second = reader().0;
+        second.library = load();
+        second.select_tab(Some((1, info(3))), None);
+        assert_eq!(second.current_place(), first.current_place());
+        let mut shorter = reader().0;
+        shorter.library = load();
+        shorter.force_view = true;
+        shorter.select_tab(Some((1, info(2))), None);
+        assert_eq!(shorter.page, 1);
+        assert!(shorter.continuous);
+        assert_eq!(shorter.current_place().y, 0.);
+        assert_eq!(shorter.fit, Fit::Width);
+        Ok(())
+    }
+
+    #[test]
+    fn dragging_over_a_link_selects_text_and_opening_it_needs_confirmation() {
+        let (mut reader, _) = reader();
+        let ctx = Context::default();
+        let url = url::Url::parse("https://example.invalid/test").unwrap();
+        reader.page_text.insert(
+            0,
+            Some(PageText {
+                links: vec![Link {
+                    bounds: Rect::from_min_max(pos2(0.2, 0.4), pos2(0.8, 0.6)),
+                    quads: vec![],
+                    target: LinkTarget::Web(url.clone()),
+                }],
+                size: vec2(600., 800.),
+                has_image: false,
+                runs: vec![],
+                objects: vec![],
+                annotations: vec![],
+                fields: vec![],
+                tilted: vec![],
+                glyphs: [0.3, 0.4, 0.5, 0.6]
+                    .into_iter()
+                    .map(|x| Glyph {
+                        text: 'A',
+                        bounds: Some(Rect::from_center_size(pos2(x, 0.5), vec2(0.04, 0.04))),
+                    })
+                    .collect(),
+            }),
+        );
+        frame(&mut reader, &ctx, vec![]);
+        let rect = reader.page_view.unwrap().bounds;
+        let a = rect.lerp_inside(vec2(0.3, 0.5));
+        let b = rect.lerp_inside(vec2(0.6, 0.5));
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(a), pointer(a, true)],
+        );
+        frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(b)]);
+        frame(&mut reader, &ctx, vec![pointer(b, false)]);
+        assert_eq!(reader.selection.unwrap().end, (0, 3));
+        assert!(reader.website.is_none());
+        let click = |r: &mut Reader, p| {
+            frame(
+                r,
+                &ctx,
+                vec![egui::Event::PointerMoved(p), pointer(p, true)],
+            );
+            frame(r, &ctx, vec![pointer(p, false)])
+        };
+        let dialog = click(&mut reader, a);
+        let urls = |out: FullOutput| {
+            out.platform_output
+                .commands
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    OutputCommand::OpenUrl(url) => Some(url.url),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(urls(dialog).is_empty());
+        assert_eq!(reader.website.as_ref(), Some(&url));
+        frame(&mut reader, &ctx, vec![]);
+        let cancel = frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(urls(cancel).is_empty() && reader.website.is_none());
+        reader.follow_link(LinkTarget::Web(url.clone()));
+        for _ in 0..15 {
+            frame(&mut reader, &ctx, vec![]);
+        }
+        let output = frame(&mut reader, &ctx, vec![]);
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let Shape::Text(t) = &shape.shape
+                    && t.galley.text() == "在瀏覽器開啟"
+                {
+                    return Some(t.pos + t.galley.size() * 0.5);
+                }
+                None
+            })
+            .expect("confirmation button");
+        let accepted = click(&mut reader, button);
+        assert_eq!(urls(accepted), [url.as_str()]);
+        assert!(reader.website.is_none());
+    }
+
+    #[test]
+    fn select_across_pages_in_both_directions_and_apply_once() {
+        let (mut reader, requests) = reader();
+        let ctx = Context::default();
+        reader.info.as_mut().unwrap().pages = 3;
+        let sizes = vec![vec2(984., 215.); 3];
+        let layout = PageStrip::new(&sizes, TEST_VIEW, 1.);
+        reader.page_sizes = sizes;
+        for i in 0..3 {
+            let mut text = PageText {
+                links: Vec::new(),
+                size: vec2(984., 215.),
+                has_image: false,
+                runs: vec![],
+                objects: vec![],
+                annotations: vec![],
+                fields: vec![],
+                glyphs: vec![],
+                tilted: vec![],
+            };
+            if i != 1 {
+                for (j, ch) in "ABCD".chars().enumerate() {
+                    text.glyphs.push(Glyph {
+                        text: ch,
+                        bounds: Some(Rect::from_center_size(
+                            pos2(0.2 + 0.04 * j as f32, 0.5),
+                            vec2(0.025, 0.08),
+                        )),
+                    });
+                }
+            }
+            reader.page_text.insert(i, Some(text));
+        }
+        frame(&mut reader, &ctx, vec![]);
+        let a = layout.page(0).lerp_inside(vec2(0.24, 0.5));
+        let b = layout.page(2).lerp_inside(vec2(0.28, 0.5));
+        let forward = TextSpan {
+            anchor: (0, 1),
+            end: (2, 2),
+        };
+        let reverse = TextSpan {
+            anchor: (2, 2),
+            end: (0, 1),
+        };
+        for (from, to, expected) in [(a, b, forward), (b, a, reverse)] {
+            frame(
+                &mut reader,
+                &ctx,
+                vec![Event::PointerMoved(from), pointer(from, true)],
+            );
+            frame(&mut reader, &ctx, vec![Event::PointerMoved(to)]);
+            frame(&mut reader, &ctx, vec![pointer(to, false)]);
+            assert_eq!(reader.selection, Some(expected));
+            assert_eq!(reader.page, expected.end.0);
+            for (i, wanted) in [(0, "BCD"), (1, ""), (2, "ABC")] {
+                let layer = reader.page_text[&i].as_ref().unwrap();
+                assert_eq!(
+                    expected
+                        .on_page(i, layer)
+                        .map(|r| layer.copied_text(r))
+                        .unwrap_or_default(),
+                    wanted
+                );
+            }
+        }
+        frame(&mut reader, &ctx, vec![Event::Copy]);
+        assert!(
+            requests
+                .try_iter()
+                .any(|r| matches!(r,Request::CopySpan(s) if s==reverse))
+        );
+        reader.busy = false;
+        reader.set_tool(PageTool::Markup(Markup::Highlight));
+        frame(
+            &mut reader,
+            &ctx,
+            vec![Event::PointerMoved(a), pointer(a, true)],
+        );
+        frame(&mut reader, &ctx, vec![Event::PointerMoved(b)]);
+        frame(&mut reader, &ctx, vec![pointer(b, false)]);
+        assert_eq!(requests.try_iter().filter(|r|matches!(r, Request::Edit(_,Edit::MarkAcross(s,Markup::Highlight,_)) if *s==forward)).count(),1);
+        assert!(reader.selection.is_none());
+    }
+
+    #[test]
     fn continuous_view_selects_text_on_the_second_visible_page() {
         let (mut reader, _requests) = reader();
         let ctx = Context::default();
         reader.info.as_mut().unwrap().pages = 2;
-        reader.continuous = true;
+        assert!(reader.continuous);
         reader.page_sizes = vec![vec2(760.0, 220.0), vec2(380.0, 480.0)];
         let strip = PageStrip::new(&reader.page_sizes, TEST_VIEW, 1.0);
         let page = strip.page(1);
@@ -4412,6 +5197,7 @@ mod interaction_tests {
         reader.page_text.insert(
             1,
             Some(PageText {
+                links: Vec::new(),
                 has_image: false,
                 tilted: Vec::new(),
                 size: reader.page_sizes[1],

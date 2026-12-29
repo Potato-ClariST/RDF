@@ -14,7 +14,11 @@ try {
         throw "Release tag $Tag does not match package version $expectedTag"
     }
     $runtime = if ($env:RDF_PDFIUM_DIR) { $env:RDF_PDFIUM_DIR } else { '.rdf-runtime' }
-    cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+    python scripts/check_toolchain.py
+    if ($LASTEXITCODE -ne 0) { throw 'Check the Rust toolchain pin' }
+    $sysroot = rustc --print sysroot
+    if ($LASTEXITCODE -ne 0) { throw 'Could not locate Rust' }
+    cargo build --release --locked --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw "RDF build failed ($LASTEXITCODE)" }
     $name = "RDF-$Tag-windows-x64"
     $package = Join-Path $OutputDirectory $name
@@ -22,7 +26,10 @@ try {
     $files = [ordered]@{
         'RDF.exe' = 'target/x86_64-pc-windows-msvc/release/rdf.exe'
         'pdfium.dll' = Join-Path $runtime 'pdfium.dll'
-        'PDFium-LICENSE.txt' = Join-Path $runtime 'PDFium-LICENSE.txt'
+        'LICENSE' = 'LICENSE'
+        'PDFium-LICENSE.txt' = 'PDFium-LICENSE.txt'
+        'THIRD-PARTY-NOTICES.txt' = 'THIRD-PARTY-NOTICES.txt'
+        'COPYRIGHT-library.html' = Join-Path $sysroot 'share/doc/rust/COPYRIGHT-library.html'
         'Lopdf-LICENSE.txt' = 'Lopdf-LICENSE.txt'
         'Font-LICENSES.txt' = 'Font-LICENSES.txt'
         'README.md' = 'README.md'
@@ -30,7 +37,7 @@ try {
     foreach ($file in $files.Keys) {
         Copy-Item -LiteralPath $files[$file] -Destination (Join-Path $package $file)
     }
-    # Use Explorer-compatible Deflate. Only include the six known files,
+    # Use Explorer-compatible Deflate. Only include the known files,
     # even if a local output folder already contains other files.
     $zip = Join-Path (Resolve-Path -LiteralPath $OutputDirectory).Path "$name.zip"
     $stream = [System.IO.File]::Open($zip, [System.IO.FileMode]::Create)
@@ -49,6 +56,8 @@ try {
     } finally {
         $stream.Dispose()
     }
+    python scripts/check_licenses.py --zip $zip
+    if ($LASTEXITCODE -ne 0) { throw 'Package license verification failed' }
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $name.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
 } finally {

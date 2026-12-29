@@ -298,7 +298,10 @@ pub(super) fn verify(engine: &Engine, root: PathBuf) -> Result<()> {
             reopened.edit(
                 engine,
                 page,
-                Edit::Review(Review::Text(crate::review::Markup::Underline, heading)),
+                Edit::Review(
+                    Review::Text(crate::review::Markup::Underline, heading),
+                    crate::review::BLUE,
+                ),
             )?;
             eprintln!("OCR {name}/{page} verified {phrase}");
         }

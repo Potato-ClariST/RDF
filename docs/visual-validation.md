@@ -1,4 +1,58 @@
-# Windows visual checks for RDF v0.1.0-alpha.13
+# Windows visual checks for RDF v0.1.0-alpha.15
+
+## Reading and recovery in alpha.15
+
+The [Windows walkthrough](reading-recovery.md) covers selections and markup across pages, PDF links, fit width, view history, reopening recent files and recovering interrupted edits. It includes compact and standard views, password prompts, failure cases and instructions for repeating the package tests.
+
+[![Highlighter crossing the page boundary on Windows](visual/alpha15/drag.png)](reading-recovery.md)
+
+## Scrolling and colour selection in alpha.14
+
+These Windows captures use a [three-page schedule](../tests/fixtures/schedule.pdf), a synthetic ledger and generated PDF fixtures. The standard size is 1,280 × 850 logical points and compact is 720 × 560. Page colours stay the same when the app switches themes.
+
+![Two highlight colours on the same line, shapes, pen, note and added text](visual/palette-page.png)
+
+| Check | Windows views |
+| --- | --- |
+| New PDF opens in continuous view | [Scroll between pages 1 and 2](visual/scroll-between.png) · [Drag the scrollbar to page 3](visual/scroll-thumb.png) |
+| Use the mouse wheel immediately after opening the released EXE | [Dark mode](visual/wheel-crossing.png) · [Compact light mode](visual/wheel-compact.png) · [Page 2 becomes active](visual/wheel-second.png) |
+| Highlight while moving through the document | [Pink on page 2](visual/highlight-second.png) · [Reopen with blue on page 3](visual/highlight-third.png) |
+| Preserve the active page | [Single page](visual/scroll-single.png) · [Back to continuous](visual/scroll-return.png) · [Open editing on page 154](visual/scroll-edit-compact.png) |
+| Pick a colour for selected text | [Right-click in compact reading mode](visual/quick-colours.png) · [Custom teal highlighter](visual/highlight-custom.png) |
+| Choose a custom colour | [Pen spectrum](visual/ink-spectrum.png) · [Compact editor](visual/palette-compact.png) · [Reject an invalid HEX value](visual/ink-invalid.png) · [Enter changes the colour and keeps the text draft](visual/palette-text.png) |
+| Recolour the first of two highlights | [Undo](visual/highlight-undo.png) · [Redo](visual/highlight-redo.png) · [Reopen in dark mode](visual/highlight-reopened.png) |
+| Keep the highlighter colour across app launches | [Select green](visual/highlight-choice.png) · [Restart](visual/highlight-restored.png) · [Double-click a word](visual/highlight-word.png) · [Apply, undo, redo and save](visual/highlight-saved.png) |
+
+The published Windows EXE opened the schedule in reading mode without a view override. Windows sent wheel messages directly to that window. The check looks for two white page margins separated by the canvas during the scroll. It verifies that both navigation buttons are enabled on the middle page, including after Page Down and switching back and forth between modes. The original and final PDF hashes must match.
+
+Windows UI Automation also selected green in light mode, highlighted the first Monday, used undo and redo, and saved the file. After restarting in dark mode the same workflow [saved green again](visual/published-colour.png) with the restored setting. All eight tools retained their separate colours across restarts on the local build. An isolated Windows replay covered highlighter drags, right-click swatches, the custom picker and zoom gestures. Physical trackpad testing was last confirmed on alpha.10.
+
+Independent checks extracted the PDFs with pypdf and rendered them with Poppler at 120 dpi. Checks cover the seven annotation types, note contents, colour, opacity, bounds, unchanged pixels outside the marks and clean pages. A separate test covers shared appearances.
+
+## Finding and replacing text in alpha.14
+
+![Review the highlighted original text and the exact proposed changes](visual/replace-review.png)
+
+- The current match stayed in view at [360% zoom](visual/search-zoom.png) and after wrapping to the [last of 270 matches](visual/search-270.png).
+- For a single replacement, only the second occurrence on a line changed. See the [compact review](visual/replace-compact.png), the [same line in dark mode](visual/replace-current.png) and the [next active result](visual/replace-follow.png).
+- The [current page](visual/replace-page.png) had four occurrences. The whole file had seven. [Leaving one row unchecked](visual/replace-skip.png) kept that text in place. A complete batch used [one undo step](visual/replace-undo.png), followed by [redo and save](visual/replace-saved.png).
+- Checked [Traditional Chinese replacement](visual/replace-traditional.png), [clipped and invisible text skipped](visual/replace-limited.png), [explicit deletion](visual/replace-delete.png) and [an unchanged document after overflow](visual/replace-refused.png).
+
+### Repeat the checks
+
+Use Windows PowerShell 7 with the full portable folder, a desktop that fits the standard test window, Python with pypdf and Pillow, and Poppler's `pdftoppm` on PATH. The [packaged test](../scripts/verify_packaged_find.ps1) uses separate settings and refuses to overwrite an existing test PDF. Run from the repo root with the EXE path assigned to `$exe`.
+
+```powershell
+$qa = (New-Item -ItemType Directory -Path "dist/check-$(Get-Date -Format yyyyMMdd-HHmmss)").FullName
+foreach ($case in 'Color','SavedColor','Scroll','One','Batch') {
+    $theme = if ($case -in 'SavedColor','Scroll','Batch') { 'dark' } else { 'light' }
+    ./scripts/verify_packaged_find.ps1 -Executable $exe -TestFolder $qa -Case $case -RunName "Pilot$case" -ProfileName Pilot -Theme $theme -Compact:($case -eq 'One')
+}
+python scripts/verify_find.py $qa --packaged-prefix Pilot
+./scripts/verify_packaged_find.ps1 -Executable $exe -TestFolder $qa -Case Scroll -RunName CompactScroll -Theme light -Compact
+```
+
+To repeat the independent PDF checks, set `RDF_PDFIUM_DIR` to the directory containing PDFium and set `RDF_VERIFY_FIND` to an empty test directory before running `cargo test --locked`. With the Traditional Chinese font installed on Windows, run `python scripts/verify_find.py $env:RDF_VERIFY_FIND --chinese --renders "$env:RDF_VERIFY_FIND/renders"`. See the [measurements and reproduction steps](performance.md) for the two separate benchmarks.
 
 ## Editing text and forms in alpha.13
 
@@ -58,7 +112,7 @@ Use an empty output directory. The Windows integration test writes fixed names f
 python scripts/fetch_pdfium.py .rdf-runtime
 $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
 $env:RDF_VERIFY_EDIT = (New-Item -ItemType Directory -Path dist/edit-check -ErrorAction Stop).FullName
-cargo +stable test --locked edited_pdf_reopens -- --nocapture
+cargo test --locked edited_pdf_reopens -- --nocapture
 python -B scripts/verify_editing.py "$env:RDF_VERIFY_EDIT"
 Remove-Item Env:RDF_VERIFY_EDIT
 ```
@@ -75,7 +129,7 @@ The screenshot checks cover visibility, alignment, focus, contrast and reachable
 
 ## Selection and markup on scans in alpha.12
 
-The [downloaded Windows preview](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.12) recognized the headings in light and dark mode. New RDF processes reopened the saved scans. The screenshots below show live search, drag selection and permanent PDF annotations. The two earlier comparison images show a development build and the published alpha.11.
+The downloaded Windows preview recognized the headings in light and dark mode. New RDF processes reopened the saved scans. The screenshots below show live search, drag selection and permanent PDF annotations. The two earlier comparison images show a development build and the published alpha.11.
 
 ![A saved underline on a tilted Traditional Chinese scan](visual/ink-slope-underline.png)
 
@@ -101,7 +155,7 @@ Windows supplied the recognition angle. An independent comparison used the origi
 
 ## Word alignment in alpha.11
 
-Compared the same English heading in the [alpha.10 download](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.10) and the [alpha.11 download](https://github.com/potato-clarist-lab/RDF/releases/tag/v0.1.0-alpha.11). Each run recognized a fresh scan, saved it and reopened it in a new RDF process. The search and drag selections now reach the final letter. The original scanned image remains intact. The boundaries of individual letters within one word are approximate. The fix applies when a new text layer is created.
+Compared the same English heading in the alpha.10 download and the alpha.11 download. Each run recognized a fresh scan, saved it and reopened it in a new RDF process. The search and drag selections now reach the final letter. The original scanned image remains intact. The boundaries of individual letters within one word are approximate. The fix applies when a new text layer is created.
 
 Windows accessibility controls operated the portable viewer with its own PDFium library. Search input and mouse events were sent to the disposable test window. A drag enabled the copy command. The copy output was tested separately without replacing the system clipboard. Earlier screenshots below show the work leading up to this preview.
 

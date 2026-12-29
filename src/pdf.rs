@@ -1,10 +1,18 @@
 #[cfg(test)]
 mod benchmark;
 #[cfg(test)]
+mod color_verification;
+#[cfg(test)]
 mod form_verification;
+pub(crate) mod links;
 #[cfg(all(windows, test))]
 mod ocr_verification;
 mod reading_order;
+#[cfg(test)]
+mod reading_verification;
+pub(crate) mod recovery;
+#[cfg(test)]
+mod recovery_verification;
 pub(crate) mod replace;
 pub(crate) use reading_order::characters;
 mod search_index;
@@ -25,7 +33,7 @@ use crate::form_design;
 use crate::page_objects;
 use crate::page_text::{
     AnnotationGeometry, AnnotationMark, ChoiceField, ChoiceKind, ChoiceSelection, FormField,
-    FormValue, Glyph, PageText, TextRun,
+    FormValue, Glyph, PageText, TextRun, TextSpan,
 };
 use crate::pdfium_edit::{self, FormAction, InkPoint};
 use crate::placed_text;
@@ -45,14 +53,19 @@ pub struct PagePosition {
 }
 
 pub enum Edit {
+    MarkAcross(TextSpan, review::Markup, review::Rgb),
     Rotate,
     Delete,
     InsertBlank(crate::paper::Paper),
     Move(i32),
     Import(PathBuf),
     Crop(Rect),
-    Review(Review),
-    Ink(Vec<Pos2>),
+    Review(Review, review::Rgb),
+    Ink(Vec<Pos2>, review::Rgb),
+    Recolor {
+        index: usize,
+        color: review::Rgb,
+    },
     Bookmark(BookmarkEdit),
     Design(form_design::Change),
     ReplaceMatches(Box<replace::Plan>, crate::job::Job),
@@ -61,6 +74,7 @@ pub enum Edit {
         value: FormValue,
     },
     Comment {
+        color: review::Rgb,
         position: PagePosition,
         text: String,
     },
@@ -101,7 +115,12 @@ pub enum Edit {
 }
 
 pub enum Request {
+    ListDrafts,
+    Recover(recovery::Key, Option<Secret>),
+    DiscardDraft(recovery::Key),
+    Checkpoint(TabId),
     Open(PathBuf),
+    OpenRecent(PathBuf),
     Unlock(PathBuf, Secret),
     Protect(PathBuf, Secret),
     Redact {
@@ -136,6 +155,7 @@ pub enum Request {
     Search(Query),
     PrepareSearch(Option<TabId>),
     CopyText(i32),
+    CopySpan(TextSpan),
     ReadText(i32),
     FindForm {
         page: i32,
@@ -176,6 +196,8 @@ pub enum Request {
 pub type TabId = u64;
 
 pub struct Info {
+    pub backup: recovery::Status,
+    pub recovered: Option<Box<recovery::Recovered>>,
     pub access: Access,
     pub path: Option<PathBuf>,
     pub pages: i32,
@@ -199,7 +221,24 @@ pub struct Match {
     pub excerpt: String,
 }
 
+/// What remains valid in the viewer after an edit. New annotations only
+/// touch the target page. Existing objects may be shared between pages.
+#[derive(Clone, Copy)]
+pub enum Refresh {
+    Annotated(i32),
+    Content,
+    Layout,
+    Navigate(i32),
+}
+
 pub enum Event {
+    MissingRecent(PathBuf),
+    Drafts {
+        offers: Vec<recovery::Offer>,
+        startup: bool,
+    },
+    RecoveryPassword(recovery::Key, bool),
+    Checkpointed(TabId, recovery::Status),
     PasswordRequired {
         path: PathBuf,
         retry: bool,
@@ -213,7 +252,7 @@ pub enum Event {
     FieldDesign(form_design::Selection, Option<Rect>),
     ParagraphPreview(ColorImage, usize),
     Replacements(Box<replace::Plan>),
-    Updated(Info, Option<i32>),
+    Updated(Info, Refresh),
     #[cfg(windows)]
     OcrLanguages(Option<crate::ocr::windows_ocr::Languages>),
     #[cfg(windows)]
@@ -224,6 +263,7 @@ pub enum Event {
     Drawn(Render, Result<ColorImage>),
     Matches(Query, Vec<Match>),
     Text(String),
+    CopiedSelection(String),
     TextLayer(i32, Result<PageText>),
     FormFound {
         field: Option<(i32, usize)>,
@@ -236,7 +276,7 @@ pub enum Event {
     Failure(String),
 }
 
-pub fn start(ui: UiContext) -> (Sender<Request>, Receiver<Event>) {
+pub fn start(ui: UiContext, profile: Option<PathBuf>) -> (Sender<Request>, Receiver<Event>) {
     let (tx, requests) = mpsc::channel();
     let (events, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -251,7 +291,18 @@ pub fn start(ui: UiContext) -> (Sender<Request>, Receiver<Event>) {
                 return;
             }
         };
-        let mut documents = Documents::default();
+        let mut documents = Documents {
+            recovery: recovery::Store::new(profile.as_deref()),
+            ..Default::default()
+        };
+        if let Ok(offers) = documents.recovery.scan()
+            && !offers.is_empty()
+        {
+            report(Event::Drafts {
+                offers,
+                startup: true,
+            });
+        }
         while let Some(request) = documents.next_request(&requests) {
             match documents.handle(&engine, request) {
                 Ok(event) => report(event),
@@ -265,6 +316,7 @@ pub fn start(ui: UiContext) -> (Sender<Request>, Receiver<Event>) {
 
 #[derive(Default)]
 struct Documents<'a> {
+    recovery: recovery::Store,
     tabs: Vec<(TabId, Document<'a>)>,
     active: Option<usize>,
     next_id: TabId,
@@ -277,6 +329,12 @@ impl<'a> Documents<'a> {
     // Check the channel between pages so drawing and edits take precedence.
     fn next_request(&mut self, rx: &Receiver<Request>) -> Option<Request> {
         loop {
+            let next = self.next_checkpoint();
+            if let Some((tab, wait)) = next
+                && wait.is_zero()
+            {
+                return Some(Request::Checkpoint(tab));
+            }
             let request = match rx.try_recv() {
                 Ok(request) => request,
                 Err(mpsc::TryRecvError::Empty) if self.continuing.is_some() => {
@@ -286,7 +344,17 @@ impl<'a> Documents<'a> {
                     continue;
                 }
                 Err(mpsc::TryRecvError::Empty) if self.prepare_page() => continue,
-                Err(mpsc::TryRecvError::Empty) => rx.recv().ok()?,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some((_, wait)) = next {
+                        match rx.recv_timeout(wait) {
+                            Ok(request) => request,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                        }
+                    } else {
+                        rx.recv().ok()?
+                    }
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return None,
             };
             if let Request::PrepareSearch(tab) = request {
@@ -352,6 +420,7 @@ impl<'a> Documents<'a> {
         path: PathBuf,
         password: Option<Secret>,
     ) -> Result<Event> {
+        self.recovery.guard(&path)?;
         if let Some(index) = self.index_for_path(&path) {
             self.active = Some(index);
             return Ok(self.selected(None));
@@ -376,7 +445,8 @@ impl<'a> Documents<'a> {
     }
 
     fn handle(&mut self, engine: &'a Engine, request: Request) -> Result<Event> {
-        let event = self.dispatch(engine, request)?;
+        let mut event = self.dispatch(engine, request)?;
+        self.after_change(&mut event);
         // Read and draw requests may be interleaved with a large search.
         // A tab switch or a new revision must never resume an old cursor.
         match &event {
@@ -391,7 +461,21 @@ impl<'a> Documents<'a> {
 
     fn dispatch(&mut self, engine: &'a Engine, request: Request) -> Result<Event> {
         match request {
-            Request::Open(path) => self.open(engine, path, None),
+            Request::ListDrafts => Ok(Event::Drafts {
+                offers: self.recovery.scan()?,
+                startup: false,
+            }),
+            Request::DiscardDraft(key) => {
+                self.recovery.discard(&key)?;
+                Ok(Event::Drafts {
+                    offers: self.recovery.scan()?,
+                    startup: false,
+                })
+            }
+            Request::Recover(key, password) => self.recover(engine, key, password),
+            Request::Checkpoint(tab) => self.checkpoint(tab),
+            Request::OpenRecent(path) if !path.is_file() => Ok(Event::MissingRecent(path)),
+            Request::Open(path) | Request::OpenRecent(path) => self.open(engine, path, None),
             Request::Unlock(path, password) => self.open(engine, path, Some(password)),
             Request::Example => Ok(self.insert(Document::new(example(engine)?, None))),
             Request::Create(paper) => {
@@ -413,6 +497,7 @@ impl<'a> Documents<'a> {
             }
             Request::CloseTab => {
                 let index = self.active.context("沒有開啟的 PDF")?;
+                self.tabs[index].1.draft.clear()?;
                 let (id, _) = self.tabs.remove(index);
                 self.active = (!self.tabs.is_empty()).then(|| index.min(self.tabs.len() - 1));
                 Ok(self.selected(Some(id)))
@@ -424,6 +509,8 @@ impl<'a> Documents<'a> {
                 | Request::ExportImage { path, .. }
                 | Request::Extract { path, .. } = &request
                 {
+                    self.recovery.guard(path)?;
+                    self.tabs[index].1.draft.guard(path)?;
                     ensure!(
                         self.index_for_path(path).is_none(),
                         "請選擇其他檔名，避免覆寫已開啟的文件"
@@ -431,12 +518,16 @@ impl<'a> Documents<'a> {
                 }
                 #[cfg(windows)]
                 if let Request::Sign { path, .. } = &request {
+                    self.recovery.guard(path)?;
+                    self.tabs[index].1.draft.guard(path)?;
                     ensure!(
                         self.index_for_path(path).is_none(),
                         "請選擇新檔名，保留原始文件"
                     );
                 }
                 if let Request::Save(path) = &request {
+                    self.recovery.guard(path)?;
+                    self.tabs[index].1.draft.guard(path)?;
                     ensure!(
                         self.index_for_path(path).is_none_or(|owner| owner == index),
                         "另一個分頁正在使用這個檔案名稱"
@@ -602,6 +693,7 @@ struct Revision {
 }
 
 struct Document<'a> {
+    draft: recovery::Draft,
     pdf: PdfDocument<'a>,
     access: Access,
     protection: Option<Box<Protection>>,
@@ -622,6 +714,7 @@ impl<'a> Document<'a> {
     fn new(pdf: PdfDocument<'a>, path: Option<PathBuf>) -> Self {
         Self {
             pdf,
+            draft: recovery::Draft::from_path(path.as_deref()),
             access: Access::default(),
             protection: None,
             original: None,
@@ -639,6 +732,8 @@ impl<'a> Document<'a> {
     fn info(&self) -> Info {
         let mut ancestry = std::collections::HashMap::new();
         Info {
+            backup: self.draft.status.clone(),
+            recovered: self.draft.recovered_info(),
             access: self.access,
             path: self.path.clone(),
             pages: self.pdf.pages().len(),
@@ -688,7 +783,7 @@ impl<'a> Document<'a> {
             }
             #[cfg(windows)]
             Request::Print { .. } => ensure!(self.access.print, "此文件禁止高品質列印"),
-            Request::CopyText(_) | Request::ExportImage { .. } => {
+            Request::CopyText(_) | Request::CopySpan(_) | Request::ExportImage { .. } => {
                 ensure!(self.access.copy, "此文件禁止複製內容")
             }
             Request::Extract { .. }
@@ -799,6 +894,20 @@ impl<'a> Document<'a> {
                 let text = visible_text(&self.pdf.pages().get(index)?)?;
                 Ok(Event::Text(text))
             }
+            Request::CopySpan(span) => {
+                let mut text = String::new();
+                self.for_each_selected_page(span, |_, layer, range| {
+                    let selected = layer.copied_text(range);
+                    let part = selected.trim_matches(['\r', '\n']);
+                    if !part.trim().is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(part);
+                    }
+                })?;
+                Ok(Event::CopiedSelection(text))
+            }
             Request::ReadText(index) => Ok(Event::TextLayer(
                 index,
                 read_layer(
@@ -870,20 +979,29 @@ impl<'a> Document<'a> {
                 self.preview_paragraph(engine, index, change)
             }
             Request::Edit(index, edit) => {
-                let focus = match &edit {
-                    Edit::Move(to) => Some(*to),
-                    Edit::InsertBlank(_) => Some(index + 1),
-                    _ => None,
+                let refresh = match &edit {
+                    Edit::Move(to) => Refresh::Navigate(*to),
+                    Edit::InsertBlank(_) => Refresh::Navigate(index + 1),
+                    Edit::Delete | Edit::Import(_) | Edit::Crop(_) | Edit::Rotate => {
+                        Refresh::Layout
+                    }
+                    Edit::Review(..) | Edit::Comment { .. } | Edit::Ink(..) => {
+                        Refresh::Annotated(index)
+                    }
+                    _ => Refresh::Content,
                 };
                 self.edit(engine, index, edit)?;
-                Ok(Event::Updated(self.info(), focus))
+                Ok(Event::Updated(self.info(), refresh))
             }
             Request::Undo | Request::Redo => {
                 self.restore(engine, matches!(request, Request::Undo))?;
-                Ok(Event::Updated(self.info(), None))
+                Ok(Event::Updated(self.info(), Refresh::Layout))
             }
             Request::Save(path) => {
-                self.save(&path)?;
+                self.save(&path).map_err(|e| {
+                    anyhow::anyhow!("儲存失敗（{e}）。請確認寫入權限或另選資料夾。")
+                })?;
+                self.draft.stamp = recovery::stamp(&path);
                 self.path = Some(path);
                 self.saved_revision = Some(self.revision);
                 Ok(Event::Saved(self.info()))
@@ -929,7 +1047,12 @@ impl<'a> Document<'a> {
                 write_file(&path, &encoded.into_inner())?;
                 Ok(Event::Exported("已匯出頁面圖片", path))
             }
-            Request::Open(_)
+            Request::Checkpoint(_)
+            | Request::Recover(..)
+            | Request::ListDrafts
+            | Request::DiscardDraft(_)
+            | Request::Open(_)
+            | Request::OpenRecent(_)
             | Request::Unlock(..)
             | Request::Create(_)
             | Request::FromImages(_)
@@ -1085,11 +1208,64 @@ impl<'a> Document<'a> {
         ))
     }
 
+    fn for_each_selected_page(
+        &self,
+        span: TextSpan,
+        mut visit: impl FnMut(i32, &PageText, crate::page_text::Selection),
+    ) -> Result<()> {
+        let pages = span.pages();
+        ensure!(
+            *pages.start() >= 0 && *pages.end() < self.pdf.pages().len(),
+            "選取範圍超出文件"
+        );
+        for index in pages {
+            let layer = read_layer(&self.pdf, index, None)?;
+            if let Some(range) = span.on_page(index, &layer) {
+                visit(index, &layer, range);
+            }
+        }
+        Ok(())
+    }
+
     fn edit(&mut self, engine: &'a Pdfium, index: i32, edit: Edit) -> Result<()> {
         if let Edit::ReplaceMatches(plan, job) = edit {
             return plan.apply(self, engine, &job);
         }
         let before = self.snapshot()?;
+        if let Edit::MarkAcross(span, kind, color) = edit {
+            let mut ranges = Vec::new();
+            self.for_each_selected_page(span, |page, layer, range| {
+                if layer.glyphs[range.range()]
+                    .iter()
+                    .any(|g| g.bounds.is_some() && !g.text.is_whitespace())
+                {
+                    ranges.push((page, range));
+                }
+            })?;
+            ensure!(!ranges.is_empty(), "請先選取文字");
+            let bytes = Source::new(review::add_across_pages(
+                &before.bytes,
+                &self.pdf,
+                &ranges,
+                kind,
+                color,
+            )?);
+            ensure!(bytes.len() <= HISTORY_BYTES, "編輯結果超過 128 MiB");
+            let reopened = bytes.open(engine, None)?;
+            for (page, range) in ranges {
+                let count = self.pdf.pages().get(page)?.annotations().len();
+                let check = reopened.pages().get(page)?;
+                ensure!(
+                    check.annotations().len() == count + 1
+                        && check.annotations().get(count)?.annotation_type()
+                            == Review::Text(kind, range).kind(),
+                    "第 {} 頁的標記未通過驗證",
+                    page + 1
+                );
+            }
+            self.commit(reopened, bytes, before);
+            return Ok(());
+        }
         if let Edit::FillForm { widget, value } = edit {
             return self.fill_form(engine, index, widget, value, before);
         }
@@ -1110,7 +1286,9 @@ impl<'a> Document<'a> {
             _ => None,
         };
         let new_annotation = match &edit {
-            Edit::Review(action) => Some(action.kind()),
+            Edit::Review(action, _) => Some(action.kind()),
+            Edit::Comment { .. } => Some(PdfPageAnnotationType::Text),
+            Edit::Ink(..) => Some(PdfPageAnnotationType::Ink),
             _ => None,
         };
         let mut design = None;
@@ -1129,9 +1307,23 @@ impl<'a> Document<'a> {
                 paragraph = Some((change, result.lines));
                 result.bytes
             }
-            Edit::Review(action) => {
+            Edit::Recolor { index: mark, color } => {
                 let page = self.pdf.pages().get(index)?;
-                review::add(&before.bytes, &page, index, action)?
+                let annotation = page.annotations().get(mark)?;
+                ensure!(can_edit_annotation(&annotation), "此標記已鎖定");
+                annotation_edit::recolor(&before.bytes, index, mark, color)?
+            }
+            Edit::Comment {
+                position,
+                text,
+                color,
+            } => {
+                let page = self.pdf.pages().get(index)?;
+                review::add_note(&before.bytes, &page, index, position, &text, color)?
+            }
+            Edit::Review(action, color) => {
+                let page = self.pdf.pages().get(index)?;
+                review::add(&before.bytes, &page, index, action, color)?
             }
             Edit::Text {
                 position,
@@ -1154,7 +1346,7 @@ impl<'a> Document<'a> {
                 pdfium_edit::move_page(engine, &before.bytes, index, to, HISTORY_BYTES)?
             }
             Edit::Bookmark(edit) => bookmarks::edit(&before.bytes, index, edit)?,
-            Edit::Ink(points) => {
+            Edit::Ink(points, color) => {
                 let page = self.pdf.pages().get(index)?;
                 let points = points
                     .into_iter()
@@ -1165,7 +1357,7 @@ impl<'a> Document<'a> {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                pdfium_edit::add_ink(engine, &before.bytes, index, &points, HISTORY_BYTES)?
+                pdfium_edit::add_ink(engine, &before.bytes, index, &points, color, HISTORY_BYTES)?
             }
             Edit::MoveInk { index: mark, delta } => {
                 let page = self.pdf.pages().get(index)?;
@@ -1444,10 +1636,13 @@ fn can_edit_annotation(annotation: &PdfPageAnnotation<'_>) -> bool {
 fn apply_edit(engine: &Pdfium, pdf: &mut PdfDocument<'_>, index: i32, edit: Edit) -> Result<()> {
     match edit {
         Edit::Move(_)
-        | Edit::Ink(_)
+        | Edit::Ink(..)
+        | Edit::Comment { .. }
+        | Edit::Recolor { .. }
         | Edit::Bookmark(_)
         | Edit::FillForm { .. }
-        | Edit::Review(_)
+        | Edit::MarkAcross(..)
+        | Edit::Review(..)
         | Edit::MoveInk { .. }
         | Edit::ResizeShape { .. } => {
             unreachable!("native edits operate on the preserved document snapshot")
@@ -1493,14 +1688,6 @@ fn apply_edit(engine: &Pdfium, pdf: &mut PdfDocument<'_>, index: i32, edit: Edit
                 "裁切範圍太小"
             );
             page.boundaries_mut().set_crop(crop)?;
-        }
-        Edit::Comment { position, text } => {
-            ensure!(!text.trim().is_empty(), "請輸入註解");
-            let mut page = pdf.pages().get(index)?;
-            let (x, y) = document_point(&page, pos2(position.x, position.y))?;
-            let mut annotation = page.annotations_mut().create_text_annotation(&text)?;
-            let icon = PdfPoints::new(18.0);
-            annotation.set_bounds(PdfRect::new(y - icon, x, y, x + icon))?;
         }
         Edit::ChangeComment {
             index: annotation_index,
@@ -1840,12 +2027,31 @@ fn read_layer(
                 .iter()
                 .any(|bounds| bounds.intersects(item.bounds))
     });
+    let mut links = Vec::new();
     let mut annotations: Vec<_> = page
         .annotations()
         .iter()
         .enumerate()
         .filter_map(|(index, annotation)| {
             if annotation.is_hidden() || annotation.is_printable_but_not_viewable() {
+                return None;
+            }
+            if let Some(link) = annotation.as_link_annotation() {
+                let rect = bounds(annotation.bounds().ok()?)?;
+                let quads = if annotation.has_attachment_points() {
+                    annotation
+                        .attachment_points()
+                        .iter()
+                        .filter_map(|q| bounds(q.to_rect()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                links.push(links::Link {
+                    bounds: rect,
+                    quads,
+                    target: links::target(pdf, link.link().ok()?),
+                });
                 return None;
             }
             let kind = annotation.annotation_type();
@@ -1864,6 +2070,8 @@ fn read_layer(
             let editable = can_edit_annotation(&annotation);
             Some(AnnotationMark {
                 index,
+                color: None,
+                highlight: kind == PdfPageAnnotationType::Highlight,
                 bounds: bounds(annotation.bounds().ok()?)?,
                 quads: if annotation.has_attachment_points() {
                     annotation
@@ -1924,14 +2132,13 @@ fn read_layer(
         && !has_custom
         && !has_ink
         && let Some((engine, bytes)) = source
-        && let Some(flags) =
-            pdfium_edit::annotation_flags(engine, bytes, index, page.annotations().len())
+        && let Some(styles) =
+            pdfium_edit::annotation_styles(engine, bytes, index, page.annotations().len())
     {
         for mark in &mut annotations {
-            if !flags
-                .get(mark.index)
-                .is_some_and(|flag| annotation_edit::writable_flags(i64::from(*flag)))
-            {
+            let style = styles.get(mark.index);
+            mark.color = style.and_then(|s| s.color);
+            if !style.is_some_and(|s| annotation_edit::writable_flags(i64::from(s.flags))) {
                 mark.editable = false;
                 mark.movable = false;
                 mark.geometry = None;
@@ -1962,6 +2169,7 @@ fn read_layer(
                 mark.geometry = None;
                 continue;
             };
+            mark.color = annotation_edit::color(pdf, dict);
             if let Some(AnnotationGeometry::Ink(strokes)) = &mut mark.geometry
                 && let Ok(paths) = annotation_edit::ink_strokes(pdf, dict)
             {
@@ -1985,6 +2193,7 @@ fn read_layer(
         }
     }
     Ok(PageText {
+        links,
         has_image,
         size,
         glyphs,
@@ -2660,7 +2869,7 @@ mod tests {
             count: 3,
         };
         let event = doc.handle(engine, Request::Edit(0, Edit::InsertBlank(inserted)))?;
-        assert!(matches!(event, Event::Updated(_, Some(1))));
+        assert!(matches!(event, Event::Updated(_, Refresh::Navigate(1))));
         assert_eq!(doc.info().pages, 5);
         doc.restore(engine, true)?;
         assert_eq!(doc.info().pages, 2);
@@ -2689,6 +2898,64 @@ mod tests {
         }
         if let Some(output) = std::env::var_os("RDF_VERIFY_PHASE5") {
             std::fs::copy(path, Path::new(&output).join("Custom-pages.pdf"))?;
+        }
+        Ok(())
+    }
+
+    fn verify_across_pages(engine: &Engine) -> Result<()> {
+        use crate::review::Markup;
+        let bytes = include_bytes!("../tests/fixtures/schedule.pdf");
+        let dir = tempfile::tempdir()?;
+        for kind in [Markup::Highlight, Markup::Underline, Markup::Strikeout] {
+            let mut doc = Document::new(engine.load_pdf_from_byte_slice(bytes, None)?, None);
+            doc.edit(engine, 0, Edit::InsertBlank(Default::default()))?;
+            let a = text_layer(&doc.pdf, 0)?.matches("Monday")[0].anchor;
+            let b = text_layer(&doc.pdf, 3)?.matches("Monday")[0].end;
+            let range = TextSpan {
+                anchor: (3, b),
+                end: (0, a),
+            };
+            let Event::CopiedSelection(text) = doc.handle(engine, Request::CopySpan(range))? else {
+                anyhow::bail!("Expected a selection")
+            };
+            assert!(
+                text.starts_with("Monday")
+                    && text.contains("Shoreline walk")
+                    && text.ends_with("Monday"),
+                "{text}"
+            );
+            doc.access.copy = false;
+            assert!(doc.handle(engine, Request::CopySpan(range)).is_err());
+            doc.access.copy = true;
+            let before = doc.revision;
+            let apply = |s| Request::Edit(3, Edit::MarkAcross(s, kind, [17, 128, 201]));
+            assert!(
+                doc.handle(
+                    engine,
+                    apply(TextSpan {
+                        end: (5, 0),
+                        ..range
+                    })
+                )
+                .is_err()
+            );
+            assert_eq!(doc.revision, before);
+            doc.handle(engine, apply(range))?;
+            let after = doc.revision;
+            doc.handle(engine, Request::Undo)?;
+            assert_eq!(doc.revision, before);
+            for i in 0..4 {
+                assert!(doc.pdf.pages().get(i)?.annotations().is_empty());
+            }
+            doc.handle(engine, Request::Redo)?;
+            assert_eq!(doc.revision, after);
+            let path = dir.path().join(format!("across-{kind:?}.pdf"));
+            doc.save(&path)?;
+            let reopened = engine.load_pdf_from_file(&path, None)?;
+            for i in 0..4 {
+                let page = reopened.pages().get(i)?;
+                assert_eq!(page.annotations().len(), usize::from(i != 1));
+            }
         }
         Ok(())
     }
@@ -2739,7 +3006,12 @@ mod tests {
                 Review::Text(Markup::Strikeout, select("Strike this")),
                 Review::Shape(Outline::Ellipse, ellipse),
             ] {
-                doc.edit(engine, 1, Edit::Review(review))?;
+                let color = match review {
+                    Review::Text(Markup::Highlight, _) => review::YELLOW,
+                    Review::Text(Markup::Strikeout, _) => review::RED,
+                    _ => review::BLUE,
+                };
+                doc.edit(engine, 1, Edit::Review(review, color))?;
                 let pixels = draw(&doc.pdf, key)?.pixels;
                 assert!(
                     pixels.iter().zip(&previous).filter(|(a, b)| a != b).count() > 40,
@@ -2796,6 +3068,7 @@ mod tests {
                 engine,
                 0,
                 Edit::Comment {
+                    color: review::YELLOW,
                     position,
                     text: "Locked".into(),
                 },
@@ -2824,6 +3097,10 @@ mod tests {
             let before = locked.revision;
             for edit in [
                 Edit::RemoveAnnotation(0),
+                Edit::Recolor {
+                    index: 0,
+                    color: [35, 156, 202],
+                },
                 Edit::MoveAnnotation { index: 0, position },
                 Edit::ChangeComment {
                     index: 0,
@@ -3370,6 +3647,7 @@ mod tests {
                     Request::Edit(
                         0,
                         Edit::Comment {
+                            color: review::YELLOW,
                             position: PagePosition { x: 0.5, y: 0.6 },
                             text: "保留密碼與權限".to_string(),
                         },
@@ -3753,7 +4031,10 @@ mod tests {
             doc.edit(
                 engine,
                 1,
-                Edit::Review(Review::Text(crate::review::Markup::Underline, selection)),
+                Edit::Review(
+                    Review::Text(crate::review::Markup::Underline, selection),
+                    review::BLUE,
+                ),
             )?;
             let after = draw(&doc.pdf, key)?;
             let [w, h] = after.size;
@@ -3855,7 +4136,10 @@ mod tests {
             doc.edit(
                 engine,
                 1,
-                Edit::Review(Review::Text(crate::review::Markup::Highlight, selected)),
+                Edit::Review(
+                    Review::Text(crate::review::Markup::Highlight, selected),
+                    review::YELLOW,
+                ),
             )?;
             let annotated = text_layer(&doc.pdf, 1)?;
             let quads = &annotated.annotations[0].quads;
@@ -3983,7 +4267,11 @@ mod tests {
         verify_custom_pages(&engine)?;
         verify_glyph_transform(&engine)?;
         verify_rendering(&engine)?;
+        reading_verification::verify(&engine)?;
+        recovery_verification::verify(&engine)?;
+        verify_across_pages(&engine)?;
         verify_review(&engine)?;
+        color_verification::verify(&engine)?;
         verify_annotation_locks(&engine)?;
         let original = example(&engine)?;
         let mut document = Document::new(original, None);
@@ -4042,7 +4330,7 @@ mod tests {
         document.edit(
             &engine,
             0,
-            Edit::Review(Review::Text(Markup::Highlight, selected)),
+            Edit::Review(Review::Text(Markup::Highlight, selected), review::YELLOW),
         )?;
         assert_eq!(document.pdf.pages().get(0)?.annotations().len(), 1);
         assert_ne!(draw(&document.pdf, key)?.pixels, before_highlight.pixels);
@@ -4142,7 +4430,7 @@ mod tests {
         assert_eq!(open(&engine, split.join("part-1.pdf"))?.info().pages, 2);
         assert_eq!(open(&engine, split.join("part-2.pdf"))?.info().pages, 3);
         let first_before_move = document.pdf.pages().get(0)?.text()?.all();
-        let Event::Updated(_, Some(4)) =
+        let Event::Updated(_, Refresh::Navigate(4)) =
             document.handle(&engine, Request::Edit(0, Edit::Move(4)))?
         else {
             panic!("expected the moved page to be focused");
@@ -4170,6 +4458,7 @@ mod tests {
             &engine,
             0,
             Edit::Comment {
+                color: review::YELLOW,
                 position: note_position,
                 text: "繁體中文註解".into(),
             },
@@ -4208,10 +4497,13 @@ mod tests {
         document.edit(
             &engine,
             0,
-            Edit::Review(Review::Shape(
-                Outline::Rectangle,
-                Rect::from_min_max(pos2(0.3, 0.4), pos2(0.5, 0.55)),
-            )),
+            Edit::Review(
+                Review::Shape(
+                    Outline::Rectangle,
+                    Rect::from_min_max(pos2(0.3, 0.4), pos2(0.5, 0.55)),
+                ),
+                review::BLUE,
+            ),
         )?;
         assert_eq!(document.pdf.pages().get(0)?.annotations().len(), 1);
         document.edit(
@@ -4235,7 +4527,10 @@ mod tests {
         document.edit(
             &engine,
             0,
-            Edit::Ink(vec![pos2(0.12, 0.68), pos2(0.22, 0.76), pos2(0.38, 0.7)]),
+            Edit::Ink(
+                vec![pos2(0.12, 0.68), pos2(0.22, 0.76), pos2(0.38, 0.7)],
+                review::INK,
+            ),
         )?;
         assert_eq!(document.pdf.pages().get(0)?.annotations().len(), 2);
         assert_ne!(draw(&document.pdf, key)?.pixels, before_ink.pixels);
@@ -4244,6 +4539,7 @@ mod tests {
                 &engine,
                 0,
                 Edit::Comment {
+                    color: review::YELLOW,
                     position: PagePosition { x: 0.59, y: 0.33 },
                     text: "繁體中文註解".into(),
                 },

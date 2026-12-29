@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      packaging:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +21,7 @@ concurrency:
 jobs:
   linux:
     name: Linux (x64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -32,20 +37,24 @@ jobs:
           else
             git diff-tree --root --check -r HEAD
           fi
-      - name: Rust and lint tools
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - run: cargo +stable fmt --check
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Install and check the pinned Rust toolchain
+        run: python3 scripts/check_toolchain.py --install
+      - run: cargo fmt --check
+      - name: Check locked dependencies and Windows distribution notices
+        run: python3 scripts/check_licenses.py
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Verify and install PDFium
         run: python3 scripts/fetch_pdfium.py .rdf-runtime
       - name: Test PDF round trip
         env:
           RDF_PDFIUM_DIR: ${{ github.workspace }}/.rdf-runtime
-        run: cargo +stable test --locked
+        run: cargo test --locked
       - name: Build optimized application
-        run: cargo +stable build --release --locked
+        run: cargo build --release --locked
 
   windows:
+    # The Release workflow runs its own Windows tests on the optimized build.
+    if: ${{ !inputs.packaging }}
     name: Windows (x64)
     runs-on: windows-2025
     timeout-minutes: 35
@@ -53,13 +62,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Rust and lint tools
-        run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Install and check the pinned Rust toolchain
+        run: python scripts/check_toolchain.py --install
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Verify and install PDFium
         run: python scripts/fetch_pdfium.py .rdf-runtime
       - name: Test Windows build
         shell: pwsh
         run: |
           $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
-          cargo +stable test --locked
+          cargo test --locked
