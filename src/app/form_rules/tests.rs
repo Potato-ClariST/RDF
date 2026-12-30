@@ -560,10 +560,24 @@ fn blur_and_cancel_do_not_submit_or_transfer_undo_history_to_another_field() {
 fn calculation_field_and_rule_stay_visible_while_scrolling_sources() {
     for theme in [ThemePreference::Light, ThemePreference::Dark] {
         // Minimum width, and both sides of the split preview threshold.
-        for width in [620., 795., 796.] {
+        // The embedded fallback has different label heights from Segoe UI.
+        for (width, height, system) in [
+            (620., 470.),
+            (795., 470.),
+            (796., 470.),
+            (620., 563.),
+            (796., 614.),
+        ]
+        .into_iter()
+        .flat_map(|(w, h)| [(w, h, true), (w, h, false)])
+        {
             let (mut doc, _requests) = reader();
             let ctx = Context::default();
-            ctx.set_fonts(crate::fonts::load());
+            ctx.set_fonts(if system {
+                crate::fonts::load()
+            } else {
+                FontDefinitions::default()
+            });
             ctx.enable_accesskit();
             appearance::configure(&ctx);
             appearance::apply(&ctx, theme);
@@ -571,7 +585,7 @@ fn calculation_field_and_rule_stay_visible_while_scrolling_sources() {
                 style.animation_time = 0.;
                 style.scroll_animation = egui::style::ScrollAnimation::none();
             });
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 470.));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
             let mut draft = sample();
             let rows = &mut draft.plan.rows;
             rows.truncate(1);
@@ -611,6 +625,25 @@ fn calculation_field_and_rule_stay_visible_while_scrolling_sources() {
             frame(vec![]);
             let out = frame(vec![]);
             assert_eq!(visible_scroll_handles(&out, screen), 2);
+            // Even a descender from the previous line used to appear as a
+            // stray mark below the instructions on high-DPI displays.
+            let check_sources = |out: &FullOutput| {
+                for shape in &out.shapes {
+                    if let Shape::Text(t) = &shape.shape
+                        && t.galley.text().contains("· Internat…")
+                        && shape.clip_rect.intersects(t.visual_bounding_rect())
+                    {
+                        assert!(
+                            shape.clip_rect.contains_rect(t.visual_bounding_rect()),
+                            "window {width} × {height}, system fonts {system}, {} at {:?}, clip {:?}",
+                            t.galley.text(),
+                            t.visual_bounding_rect(),
+                            shape.clip_rect
+                        );
+                    }
+                }
+            };
+            check_sources(&out);
             let name = find(&out, "Total", screen);
             let rule = find(&out, "規則", screen);
             let help = find(
@@ -635,16 +668,7 @@ fn calculation_field_and_rule_stay_visible_while_scrolling_sources() {
             assert_eq!(find(&out, "Total", screen), name);
             assert_eq!(find(&out, "規則", screen), rule);
             find(&out, "15 · Internat…harge_15", screen);
-            // Even a descender from the previous line used to appear as a
-            // stray mark below the instructions on high-DPI displays.
-            for shape in &out.shapes {
-                if let Shape::Text(t) = &shape.shape
-                    && t.galley.text().contains("· Internat…")
-                    && shape.clip_rect.intersects(t.visual_bounding_rect())
-                {
-                    assert!(shape.clip_rect.contains_rect(t.visual_bounding_rect()));
-                }
-            }
+            check_sources(&out);
 
             // Recover an offscreen source by keyboard focus alone, then Tab
             // to its neighbour and toggle it without changing the field.
@@ -679,6 +703,7 @@ fn calculation_field_and_rule_stay_visible_while_scrolling_sources() {
             };
             press(Key::Tab);
             let out = press(Key::Space);
+            check_sources(&out);
             find(&out, "2 · Internat…Charge_2", screen);
             let dialog = doc.designer.advanced.as_ref().unwrap();
             assert_eq!(dialog.plan.rows[dialog.index].rule.inputs, [1]);

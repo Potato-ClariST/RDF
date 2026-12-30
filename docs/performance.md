@@ -2,7 +2,7 @@
 
 ## Windows x64 v0.1.0
 
-The portable ZIP is **7,951,151 bytes**. Its ten extracted files total 19,886,644 bytes, including RDF.exe (8,954,368 bytes), rdf-guard.exe (633,856 bytes), PDFium and notices. The whole program did not reach the 100× size or speed target.
+The portable ZIP is **7,951,473 bytes**. Its ten extracted files total 19,888,180 bytes, including RDF.exe (8,955,904 bytes), rdf-guard.exe (633,856 bytes), PDFium and notices. The whole program did not reach the 100× size or speed target.
 
 This run used Rust 1.101.0 and a 7,569,153-byte [generated ledger](../scripts/performance_fixture.py) with 270 pages. These are medians of seven in-process measurements. They exclude application startup, the event queue and display latency. The first search matched on page 1. A later match can take longer to appear. See the [individual samples](performance-stable-samples.csv).
 

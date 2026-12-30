@@ -35,6 +35,17 @@
 
 每頁最多管理 128 個欄位，當中可有最多 64 個建議。複雜欄位可能略過。自動核對受 128 MiB 編輯限制及 128 個規則頁面上限約束，其他頁面請逐頁檢查。
 
+## 小視窗的計算來源
+
+在 620 × 470 的視窗選取 Total。來源清單捲到頂或底時會預留完整行高。移到最後一個來源按空白鍵，選取狀態會改變。返回第一項後可用 Tab 到下一個來源，選中的結果欄位仍為 Total。這份合成表單有 15 個可選來源，顯示的數字代表填寫順序，另有一個核取方塊不參與計算。
+
+| Windows v0.1.0 解壓版 | 首尾與鍵盤焦點 | 返回清單頂部 |
+| --- | --- | --- |
+| 淺色 | [開啟](visual/stable/Row37light-top.png) · [最後一項](visual/stable/Row37light-bottom.png) · [空白鍵勾選](visual/stable/Row37light-marked.png) | [Tab 移動](visual/stable/Row37light-returned.png) · [取消第二項](visual/stable/Row37light-toggled.png) |
+| 深色 | [開啟](visual/stable/Row37dark-top.png) · [最後一項](visual/stable/Row37dark-bottom.png) · [空白鍵勾選](visual/stable/Row37dark-marked.png) | [Tab 移動](visual/stable/Row37dark-returned.png) · [取消第二項](visual/stable/Row37dark-toggled.png) |
+
+Windows UI Automation 確認焦點及勾選結果，取消後原檔沒有改動。捲動測試另在兩種主題、五組視窗尺寸下分別載入系統及內建字型，檢查清單首尾和鍵盤返回時完整的文字邊界。
+
 ## Windows 驗證
 
 合成表單的外部修改由 pypdf 寫入。重新開啟、確認重算及另存後，pypdf 檢查欄位、外觀、順序和規則，Poppler 比較三頁的像素。只有總數和平均兩個結果區改變。位置差異最多約 0.00002 PDF 點。另一個樣本把 Fee 從 −1 改成 2，Price 仍為 1001，畫面保留提示和舊值。把 Price 改成 7 後，總數為 9，平均為 4.5。

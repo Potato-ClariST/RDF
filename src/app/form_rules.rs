@@ -764,10 +764,17 @@ impl Dialog {
                     }
                 }
             };
-            // Keep the selected field and rule in view while scrolling.
+            // Labels above the list vary with the installed fonts. At either
+            // scroll limit leave only complete checkbox rows and, if there
+            // is space, a gap for keyboard focus to scroll into view.
+            let row_height = ui.spacing().interact_size.y.max(ui.spacing().icon_width);
+            let gap = ui.spacing().item_spacing.y;
+            let pitch = row_height + gap;
+            let rows = ((ui.available_height() + gap) / pitch).floor().max(1.);
             ScrollArea::vertical()
                 .id_salt(editor.with("sources"))
-                .min_scrolled_height(ui.spacing().interact_size.y)
+                .min_scrolled_height(row_height)
+                .max_height(rows * pitch)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Reserve the expanded thumb's width even before hover.

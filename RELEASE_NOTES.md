@@ -2,7 +2,7 @@
 
 首個正式版，適用於 Windows x64。下載 `RDF-v0.1.0-windows-x64.zip`，完整解壓後執行 `RDF.exe`。請保留同目錄的 `rdf-guard.exe`、`pdfium.dll` 和授權聲明。可用 `Get-FileHash .\RDF-v0.1.0-windows-x64.zip -Algorithm SHA256` 與隨附的 `.sha256` 檔比對。
 
-Windows x64 壓縮檔共 7,951,151 bytes，SHA-256 為 `97b2c4898eee52c325ac63d334beb4380e5df3c6cbb7cce9537e6ab6339bb0b5`。
+Windows x64 壓縮檔共 7,951,473 bytes，SHA-256 為 `a3f5ee6c4f2bbfeafa2822da750e54378ff17bd4269b3c1465ba3663a5a9316e`。
 
 ### 閱讀與比較
 
@@ -14,7 +14,7 @@ Windows x64 壓縮檔共 7,951,151 bytes，SHA-256 為 `97b2c4898eee52c325ac63d3
 
 - 支援段落排版預覽、圖片裁切與替換、批註回覆、跨頁選取和自訂標記顏色。修正快捷鍵後快速輸入可能漏掉首字的問題。
 - 在「整理頁面」拖曳縮圖重排、預覽合併結果或選分割點。可離線轉換 Word、Excel 和 PowerPoint，複雜版面與掃描件的可編輯程度有限。
-- 「進階表單」可確認候選欄位、調整 Tab 次序、設定範圍和同頁計算。外部修改後請回到 RDF 核對結果。
+- 「進階表單」可確認候選欄位、調整 Tab 次序、設定範圍和同頁計算。小視窗捲到首尾時，計算來源會以整行顯示。外部修改後請回到 RDF 核對結果。
 - Windows 英文及繁體中文 OCR 使用本機已安裝的辨識語言，請對照原圖核對金額和閱讀順序。
 
 ### 文件保護
