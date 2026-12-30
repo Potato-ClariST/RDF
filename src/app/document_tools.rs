@@ -1,6 +1,8 @@
 use super::*;
 use crate::job::Job;
 use crate::protection::{Access, Secret};
+#[cfg(windows)]
+mod signatures;
 
 struct PasswordDialog {
     open: Option<PathBuf>,
@@ -27,6 +29,11 @@ use crate::ocr::windows_ocr::{Direction, LanguageChoice, Languages};
 
 #[derive(Default)]
 pub(super) struct Tools {
+    pub(super) optimize: Option<Box<optimize::Dialog>>,
+    pub(super) privacy: Option<privacy::Dialog>,
+    pub(super) office_export: Option<Box<office_export::Dialog>>,
+    pub(super) office_import: Option<office_import::Dialog>,
+    pub(super) compare: Option<compare::Dialog>,
     password: Option<PasswordDialog>,
     #[cfg(windows)]
     pub(super) report: Option<Vec<crate::signature::Report>>,
@@ -61,7 +68,13 @@ impl Tools {
         if self.ocr.is_some() || self.report.is_some() || self.signing.is_some() {
             return true;
         }
-        self.job.is_some() || self.password.is_some()
+        self.job.is_some()
+            || self.password.is_some()
+            || self.optimize.is_some()
+            || self.privacy.is_some()
+            || self.office_import.is_some()
+            || self.office_export.is_some()
+            || self.compare.is_some()
     }
 
     pub(super) fn ask_password(&mut self, path: PathBuf, retry: bool) {
@@ -122,6 +135,17 @@ impl Reader {
 
     pub(super) fn tools_menu(&mut self, ui: &mut Ui) {
         ui.menu_button("工具", |ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && self.redactions.is_none(),
+                    button("填寫與簽名…"),
+                )
+                .clicked()
+            {
+                self.open_marks(ui.ctx());
+                ui.close();
+            }
+            self.form_rules_button(ui, true);
             #[cfg(windows)]
             if ui
                 .add_enabled(self.can_recognize(), button("辨識掃描文字 (OCR)"))
@@ -130,6 +154,8 @@ impl Reader {
                 self.start_ocr();
                 ui.close();
             }
+            self.optimization_tool(ui);
+            self.office_export_tool(ui);
             if ui
                 .add_enabled(
                     !self.busy && !self.access().protected && !self.access().signed,
@@ -168,11 +194,9 @@ impl Reader {
                 }
             }
             ui.separator();
+            self.privacy_button(ui);
             if ui
-                .add_enabled(
-                    !self.busy && !self.access().protected && !self.access().signed,
-                    button("永久遮蔽內容"),
-                )
+                .add_enabled(self.can_redact(), button("永久遮蔽內容"))
                 .clicked()
             {
                 self.start_redaction();
@@ -182,6 +206,24 @@ impl Reader {
     }
 
     pub(super) fn tools_dialogs(&mut self, ctx: &Context) {
+        if self.tools.optimize.is_some() {
+            self.optimization_dialog(ctx);
+            return;
+        }
+        if self.tools.privacy.is_some() && self.tools.job.is_none() {
+            self.privacy_dialog(ctx);
+            return;
+        }
+        if self.tools.office_export.is_some() {
+            self.office_export_dialog(ctx);
+            return;
+        }
+        if self.office_import_dialog(ctx) {
+            return;
+        }
+        if self.compare_dialog(ctx) {
+            return;
+        }
         self.password_dialog(ctx);
         if let Some((job, label, first, last)) = &self.tools.job {
             Modal::new(Id::new("document_job")).show(ctx, |ui| {
@@ -215,57 +257,10 @@ impl Reader {
     #[cfg(windows)]
     fn signature_dialogs(&mut self, ctx: &Context) {
         let colors = Palette::current(ctx);
-        if let Some(reports) = &self.tools.report {
-            let mut done = false;
-            let modal = Modal::new(Id::new("signatures")).show(ctx, |ui| {
-                ui.set_width(410.0);
-                ui.heading("數位簽章驗證");
-                if reports.is_empty() {
-                    ui.label("此文件沒有可驗證的數位簽章。");
-                }
-                ScrollArea::vertical()
-                    .max_height(ctx.content_rect().height() * 0.45)
-                    .show(ui, |ui| {
-                        for (index, report) in reports.iter().enumerate() {
-                            ui.separator();
-                            let color = if report.complete {
-                                colors.accent
-                            } else {
-                                colors.error
-                            };
-                            ui.label(
-                                RichText::new(format!("簽章 {}   {}", index + 1, report.message))
-                                    .color(color)
-                                    .strong(),
-                            );
-                            if let Some(identity) = &report.identity {
-                                ui.label(format!("憑證名稱　{}", identity.name));
-                                if !identity.current {
-                                    ui.colored_label(colors.error, "憑證已過期或尚未生效");
-                                }
-                                if identity.chain_ok {
-                                    ui.label("Windows 本機憑證鏈檢查通過");
-                                } else {
-                                    ui.colored_label(
-                                        colors.error,
-                                        "本機無法確認憑證的信任鏈，請另行核對簽署者。",
-                                    );
-                                }
-                            }
-                        }
-                    });
-                ui.separator();
-                ui.label(
-                    RichText::new("離線檢查內容及憑證鏈。未查詢撤銷狀態或驗證時間戳記。")
-                        .color(colors.muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    done = ui.add(primary("關閉", colors)).clicked();
-                });
-            });
-            if done || modal.should_close() {
-                self.tools.report = None;
-            }
+        if let Some(reports) = &self.tools.report
+            && signatures::show(ctx, reports, self.access().copy, colors)
+        {
+            self.tools.report = None;
         }
         let Some(dialog) = &mut self.tools.signing else {
             return;
@@ -344,6 +339,20 @@ impl Reader {
         }
     }
 
+    // Keep conversions and derived copies beside the chosen document by
+    // default. Windows may otherwise restore a folder from a previous task.
+    pub(super) fn copy_dialog(source: Option<&Path>) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new();
+        if let Some(folder) = source
+            .and_then(Path::parent)
+            .filter(|p| p.is_absolute() && p.is_dir())
+        {
+            dialog.set_directory(folder)
+        } else {
+            dialog
+        }
+    }
+
     pub(super) fn copy_path(&mut self, suffix: &str) -> Option<PathBuf> {
         let name = self
             .info
@@ -353,7 +362,7 @@ impl Reader {
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .unwrap_or("RDF");
-        let mut path = rfd::FileDialog::new()
+        let mut path = Self::copy_dialog(self.info.as_ref()?.path.as_deref())
             .add_filter("PDF", &["pdf"])
             .set_file_name(format!("{name}-{suffix}.pdf"))
             .save_file()?;

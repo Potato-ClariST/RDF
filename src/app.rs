@@ -8,32 +8,59 @@ use eframe::egui::{self, *};
 #[cfg(test)]
 mod benchmark;
 mod choice;
+mod comments;
+mod compare;
 mod designer;
 mod document_tools;
 mod editor;
+mod file_search;
 mod find;
+mod form_rules;
+mod fullscreen;
+mod keyboard;
+use keyboard::Target as FocusTarget;
 mod library;
+mod marks;
 mod navigation;
-use navigation::{Fit, History, Place};
+use navigation::{History, Place};
 mod new_document;
 mod objects;
+mod office_export;
+mod office_import;
+mod optimize;
+mod organize_grid;
+mod organize_sources;
+mod organize_split;
+mod organizer;
+mod page_click;
 mod paint;
 mod paragraph;
+mod picture;
+#[cfg(windows)]
+mod print;
+mod privacy;
+mod reading;
 mod recovery;
 mod redaction;
 mod replace;
+#[cfg(windows)]
+mod restricted;
 mod selection;
+#[cfg(windows)]
+mod speech;
+mod zoom;
 
 use crate::appearance::{self, Palette};
 use crate::bookmarks::{BookmarkEdit, BookmarkOperation};
-use crate::page_strip::PageStrip;
+use crate::page_strip::{Facing, Fit, POINT_SCALE, PageStrip};
+use crate::page_text::search::SearchOptions;
 use crate::page_text::{
     AnnotationGeometry, AnnotationMark, ChoiceField, ChoiceKind, ChoiceSelection, FormField,
-    FormValue, PageText, Selection, TextHighlight, TextSpan,
+    FormValue, PageText, Picture, Selection, TextHighlight, TextSpan,
 };
 use crate::pdf::links::{Link, Target as LinkTarget, View as DestinationView};
 use crate::pdf::{
-    self, Edit, Event as PdfEvent, Info, Match, PagePosition, Render, Request, TabId,
+    self, Edit, Event as PdfEvent, ImageSource, Info, Match, PagePosition, Render, Request, TabId,
 };
 use crate::review::{Markup, Outline, Review};
 
@@ -65,12 +92,33 @@ struct PageView {
 }
 
 impl PageView {
-    fn adjusted(self, previous: Self, scroll: Vec2) -> Vec2 {
+    fn adjusted(self, previous: Self, scroll: Vec2, pin_edges: bool) -> Vec2 {
         let anchor = vec2(0.5, 0.25);
         let local = (scroll + anchor * previous.viewport - previous.bounds.min.to_vec2())
             / previous.bounds.size();
-        (self.bounds.min.to_vec2() + local * self.bounds.size() - anchor * self.viewport)
-            .max(Vec2::ZERO)
+        let local = if pin_edges {
+            local.clamp(Vec2::ZERO, Vec2::splat(1.))
+        } else {
+            local
+        };
+        let mut offset =
+            self.bounds.min.to_vec2() + local * self.bounds.size() - anchor * self.viewport;
+        if pin_edges {
+            // Commands follow the current sheet even in a multi-page overview.
+            // Preserve visible leading edges and centre narrower sheets.
+            if previous.bounds.top() >= scroll.y - 0.5 {
+                offset.y = self.bounds.top() - 20.;
+            }
+            if previous.bounds.left() >= scroll.x - 0.5 {
+                offset.x =
+                    self.bounds.left() - ((self.viewport.x - self.bounds.width()) * 0.5).max(20.);
+            }
+        }
+        offset.max(Vec2::ZERO)
+    }
+
+    fn zoom_offset(self, bounds: Rect, scroll: Vec2) -> Vec2 {
+        Self { bounds, ..self }.adjusted(self, scroll, true)
     }
 }
 
@@ -86,6 +134,7 @@ struct Tab {
     scroll: Vec2,
     view: Option<PageView>,
     continuous: bool,
+    facing: Facing,
 }
 
 #[derive(Default, PartialEq)]
@@ -93,6 +142,7 @@ enum Panel {
     #[default]
     Pages,
     Outline,
+    Comments,
     Search,
     Hidden,
 }
@@ -111,6 +161,11 @@ enum TextTarget {
         paragraph: Option<Box<paragraph::Draft>>,
     },
     NewComment(PagePosition),
+    Reply {
+        page: i32,
+        revision: u64,
+        parent: usize,
+    },
     ExistingComment(usize),
     Bookmark {
         rename: Option<(usize, String)>,
@@ -131,6 +186,8 @@ enum PageTool {
     Text,
     Comment,
     Image,
+    Mark,
+    Snapshot,
     Crop,
     Redact,
     Shape(Outline),
@@ -212,6 +269,10 @@ struct TextDraft {
     focus: bool,
 }
 
+fn form_text_id() -> Id {
+    Id::new("form-fill-text")
+}
+
 struct ChoiceDraft {
     widget: usize,
     name: String,
@@ -228,11 +289,16 @@ enum FormFocus {
 
 pub struct Reader {
     tools: document_tools::Tools,
+    fullscreen: Option<fullscreen::Session>,
     redactions: Option<redaction::Draft>,
     tx: Sender<Request>,
     rx: Receiver<PdfEvent>,
     #[cfg(windows)]
     window: isize,
+    #[cfg(windows)]
+    printing: Option<print::Dialog>,
+    #[cfg(windows)]
+    restricted: Option<restricted::Viewer>,
     info: Option<Info>,
     tabs: Vec<Tab>,
     active_tab: Option<TabId>,
@@ -241,9 +307,11 @@ pub struct Reader {
     panel: Panel,
     editing: bool,
     continuous: bool,
+    facing: Facing,
     default_continuous: bool,
     force_view: bool,
     library: library::Library,
+    marks: marks::Marks,
     recovery: recovery::Recovery,
     page_sizes: Vec<Vec2>,
     strip: Option<PageStrip>,
@@ -253,7 +321,7 @@ pub struct Reader {
     history: History,
     pending_place: Option<Place>,
     zoom: f32,
-    zoom_step: f32,
+    zoom_controls: zoom::Controls,
     scroll_offset: Vec2,
     page_view: Option<PageView>,
     reset_scroll: bool,
@@ -269,19 +337,24 @@ pub struct Reader {
     allow_close: bool,
     quit_after_tab_change: bool,
     query: String,
+    search_options: SearchOptions,
     results: Option<Vec<Match>>,
     match_count: usize,
     search_marks: Vec<Selection>,
     find: find::State,
+    file_search: file_search::State,
     replacement: replace::Replace,
     search_refresh: bool,
     preparing_tab: Option<TabId>,
+    comments: comments::State,
     focus_search: bool,
     page_text: HashMap<i32, Option<PageText>>,
     pending_text: Option<i32>,
     pending_link: Option<LinkTarget>,
     website: Option<url::Url>,
     selection: Option<TextSpan>,
+    picture: Option<Picture>,
+    snapshot_start: Option<Pos2>,
     selecting: Option<selection::Drag>,
     draft: Option<TextDraft>,
     choice_draft: Option<ChoiceDraft>,
@@ -293,12 +366,14 @@ pub struct Reader {
     multiline_insert: bool,
     local_font: bool,
     tool: PageTool,
+    box_anchor: Option<Pos2>,
     drag_box: Option<Rect>,
     ink_points: Vec<Pos2>,
     selected_annotation: Option<usize>,
     object_tool: objects::ObjectTool,
     annotation_drag: Option<AnnotationDrag>,
     menu_annotation: Option<(usize, bool)>,
+    organizer: Option<Box<organizer::Workspace>>,
     page_tools_open: bool,
     designer: designer::Designer,
     paper_dialog: Option<new_document::Dialog>,
@@ -308,6 +383,10 @@ pub struct Reader {
     capture: Option<Capture>,
     theme: ThemePreference,
     theme_changed: bool,
+    reading: reading::Settings,
+    keyboard: keyboard::Keyboard,
+    #[cfg(windows)]
+    speech: speech::Speech,
 }
 
 impl Reader {
@@ -322,7 +401,9 @@ impl Reader {
         let (tx, rx) = pdf::start(cc.egui_ctx.clone(), profile.clone());
         let mut reader = Self::with_worker(launch, theme, tx, rx);
         reader.library = library::Library::load(profile.as_deref());
+        reader.marks = marks::Marks::new(profile.as_deref());
         reader.load_colors(cc.storage);
+        reader.reading.load(cc.storage);
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -344,11 +425,16 @@ impl Reader {
     ) -> Self {
         let mut reader = Self {
             tools: document_tools::Tools::default(),
+            fullscreen: None,
             redactions: None,
             tx,
             rx,
             #[cfg(windows)]
             window: 0,
+            #[cfg(windows)]
+            printing: None,
+            #[cfg(windows)]
+            restricted: None,
             info: None,
             tabs: Vec::new(),
             active_tab: None,
@@ -357,9 +443,11 @@ impl Reader {
             panel: Panel::Pages,
             editing: launch.edit,
             continuous: !launch.single_page,
+            facing: Facing::default(),
             default_continuous: !launch.single_page,
             force_view: launch.force_view,
             library: Default::default(),
+            marks: Default::default(),
             recovery: Default::default(),
             page_sizes: Vec::new(),
             strip: None,
@@ -369,7 +457,7 @@ impl Reader {
             history: History::default(),
             pending_place: None,
             zoom: 1.0,
-            zoom_step: 1.0,
+            zoom_controls: Default::default(),
             scroll_offset: Vec2::ZERO,
             page_view: None,
             reset_scroll: false,
@@ -385,13 +473,16 @@ impl Reader {
             allow_close: false,
             quit_after_tab_change: false,
             query: String::new(),
+            search_options: SearchOptions::default(),
             results: None,
             match_count: 0,
             search_marks: Vec::new(),
             find: Default::default(),
+            file_search: Default::default(),
             replacement: Default::default(),
             search_refresh: false,
             preparing_tab: None,
+            comments: Default::default(),
             focus_search: false,
             page_text: HashMap::new(),
             pending_text: None,
@@ -399,6 +490,8 @@ impl Reader {
             website: None,
             selecting: None,
             selection: None,
+            picture: None,
+            snapshot_start: None,
             draft: None,
             choice_draft: None,
             focus_form: None,
@@ -409,12 +502,14 @@ impl Reader {
             multiline_insert: false,
             local_font: false,
             tool: PageTool::Select,
+            box_anchor: None,
             drag_box: None,
             ink_points: Vec::new(),
             selected_annotation: None,
             object_tool: Default::default(),
             annotation_drag: None,
             menu_annotation: None,
+            organizer: None,
             page_tools_open: false,
             designer: Default::default(),
             paper_dialog: None,
@@ -428,9 +523,13 @@ impl Reader {
             }),
             theme,
             theme_changed: false,
+            reading: Default::default(),
+            keyboard: Default::default(),
+            #[cfg(windows)]
+            speech: Default::default(),
         };
         if let Some(path) = reader.pending_open.pop_front() {
-            reader.request(Request::Open(path));
+            reader.open_document_path(path);
         } else if launch.example {
             reader.request(Request::Example);
         }
@@ -449,6 +548,8 @@ impl Reader {
         if self.busy || !self.send(request) {
             return false;
         }
+        #[cfg(windows)]
+        self.speech.stop();
         self.status.clear();
         self.error = None;
         self.busy = true;
@@ -457,6 +558,10 @@ impl Reader {
 
     fn process_events(&mut self, ctx: &Context) {
         while let Ok(event) = self.rx.try_recv() {
+            let paper = match &event {
+                PdfEvent::ViewDrawn(_, paper, _) => *paper,
+                _ => pdf::PaperColors::Original,
+            };
             match event {
                 PdfEvent::MissingRecent(path) => {
                     self.busy = false;
@@ -472,6 +577,12 @@ impl Reader {
                     }
                     self.recovery.list(offers);
                 }
+                PdfEvent::Optimized(reply) => self.optimization_reply(reply),
+                PdfEvent::Organized(reply) => self.organizer_reply(ctx, reply),
+                PdfEvent::Privacy(reply) => self.privacy_reply(reply),
+                PdfEvent::OfficeExported(reply) => self.office_export_reply(reply),
+                PdfEvent::OfficeImport(reply) => self.office_import_reply(ctx, reply),
+                PdfEvent::Compared(reply) => self.compare_reply(ctx, reply),
                 PdfEvent::Checkpointed(id, status) => self.checkpointed(id, status),
                 PdfEvent::RecoveryPassword(key, retry) => {
                     self.busy = false;
@@ -487,11 +598,13 @@ impl Reader {
                 }
                 PdfEvent::PasswordRequired { path, retry } => {
                     self.busy = false;
+                    self.file_search.pending_page = None;
                     self.tools.ask_password(path, retry);
                 }
                 PdfEvent::TabSelected { active, closed } => {
                     self.busy = false;
                     self.select_tab(active, closed);
+                    self.finish_file_jump();
                     self.recovered_tab(closed);
                     if std::mem::take(&mut self.quit_after_tab_change) {
                         self.quit(ctx);
@@ -503,6 +616,7 @@ impl Reader {
                 PdfEvent::Recognized(info, first, changed, skipped) => {
                     self.busy = false;
                     self.tools.job = None;
+                    self.comments.invalidate();
                     self.replace_info(Some(info));
                     self.navigate(first);
                     self.clear_rendering();
@@ -511,11 +625,18 @@ impl Reader {
                         "已辨識 {changed} 頁，略過 {skipped} 頁。可選取文字或按 Ctrl+F 搜尋，儲存後保留文字層。"
                     );
                 }
+                PdfEvent::FormPreview(preview) => self.preview_form_rules(ctx, *preview),
                 PdfEvent::FieldDesign(selection, proposed) => {
                     self.busy = false;
                     if self.editing && self.tool == PageTool::Field {
                         self.open_field_design(selection, proposed);
                     }
+                }
+                PdfEvent::PictureAccess(page, item, problem) => {
+                    self.object_tool.picture_access(page, item, problem);
+                }
+                PdfEvent::PicturePreview(draft, preview) => {
+                    self.receive_picture(ctx, draft, preview)
                 }
                 PdfEvent::ParagraphPreview(image, lines) => {
                     self.busy = false;
@@ -537,7 +658,13 @@ impl Reader {
                 PdfEvent::Replacements(plan) => {
                     self.busy = false;
                     self.tools.job = None;
-                    self.replacement.preview = Some(plan);
+                    if std::mem::take(&mut self.find.pending_preview) {
+                        self.replacement.preview = Some(plan);
+                    }
+                }
+                PdfEvent::Comments(list) => {
+                    self.busy = false;
+                    self.comments.received(list);
                 }
                 PdfEvent::Updated(info, refresh) => {
                     self.busy = false;
@@ -559,9 +686,18 @@ impl Reader {
                     self.draft = None;
                     self.choice_draft = None;
                     self.designer.draft = None;
+                    if self.designer.advanced.take().is_some() {
+                        self.status = "已套用表單欄位 · F6 填寫 · Ctrl+Z 復原".into();
+                    }
+                    self.comments.invalidate();
                     self.replace_info(Some(info));
                     let recolored = self.recoloring.take();
-                    self.reset_after_edit(refresh);
+                    if let pdf::Refresh::PlacedMark(page, item) = refresh {
+                        self.reset_after_edit(pdf::Refresh::Annotated(page));
+                        self.placed_mark(page, item);
+                    } else {
+                        self.reset_after_edit(refresh);
+                    }
                     if recolored.is_some() {
                         self.selected_annotation = recolored;
                     }
@@ -582,26 +718,35 @@ impl Reader {
                         self.follow(intent, ctx);
                     }
                 }
-                PdfEvent::Redacted(path) => {
-                    self.busy = false;
-                    self.tools.job = None;
-                    self.end_redaction();
-                    self.pending_open.push_front(path);
-                }
+                PdfEvent::Redacted(path, summary) => self.redaction_complete(path, summary),
                 PdfEvent::Exported(message, path) => {
                     self.busy = false;
                     self.status = format!("{message} · {}", path.display());
                 }
                 #[cfg(windows)]
-                PdfEvent::Printed(accepted) => {
-                    self.busy = false;
-                    if accepted {
-                        self.status = "已送出列印工作".into();
+                PdfEvent::PrintPreview(job, result) => {
+                    if !job.cancelled()
+                        && let Some(dialog) = self.printing.as_mut()
+                    {
+                        dialog.receive(ctx, result);
                     }
                 }
-                PdfEvent::Drawn(key, image) => {
+                #[cfg(windows)]
+                PdfEvent::Printed(accepted) => {
+                    self.busy = false;
+                    self.tools.job = None;
+                    if accepted {
+                        self.printing = None;
+                        self.status = "已送出列印工作".into();
+                    } else {
+                        self.status = "已取消列印".into();
+                    }
+                }
+                PdfEvent::Drawn(key, image) | PdfEvent::ViewDrawn(key, _, image) => {
                     self.pending.remove(&key);
-                    if key.width != THUMB_WIDTH && !self.continuous && key.page != self.page {
+                    if self.reading.paper_for(key) != paper
+                        || (key.width != THUMB_WIDTH && !self.includes_page(key.page))
+                    {
                         continue;
                     }
                     match image {
@@ -629,9 +774,26 @@ impl Reader {
                     }
                 }
                 PdfEvent::Matches(query, results) => self.receive_matches(query, results),
+                PdfEvent::FileMatches(batch) => self.file_search.receive(batch),
                 PdfEvent::CopiedSelection(text) => {
                     self.busy = false;
                     self.copy_result(ctx, text);
+                }
+                PdfEvent::CopiedImage(source, image) => {
+                    self.busy = false;
+                    let cancelled = self
+                        .tools
+                        .job
+                        .take()
+                        .is_none_or(|(job, ..)| job.cancelled())
+                        || ctx.input(|i| i.key_pressed(Key::Escape));
+                    if cancelled || !self.access().copy || self.redactions.is_some() {
+                        self.status = "已取消複製，剪貼簿未變更".into();
+                    } else {
+                        let [width, height] = image.size;
+                        ctx.copy_image(image);
+                        self.status = format!("已複製{} · {width} × {height} 像素", source.label());
+                    }
                 }
                 PdfEvent::Text(text) => {
                     if text.trim().is_empty() {
@@ -643,12 +805,13 @@ impl Reader {
                 }
                 PdfEvent::TextLayer(page, result) => {
                     self.pending_text = None;
-                    if self.continuous || page == self.page {
+                    if self.includes_page(page) {
                         if result.is_err() {
                             self.status = "無法取得本頁的文字".into();
                         }
                         self.page_text.insert(page, result.ok());
                         if page == self.page {
+                            self.reading.refresh_column();
                             self.update_search_marks();
                         }
                     }
@@ -673,6 +836,9 @@ impl Reader {
                     self.strip = None;
                 }
                 PdfEvent::Cancelled => {
+                    self.office_import_stopped();
+                    self.compare_stopped();
+                    self.file_search.pending_page = None;
                     self.recoloring = None;
                     self.replacement.applying = None;
                     self.tools.job = None;
@@ -680,6 +846,9 @@ impl Reader {
                     self.status = crate::job::Cancelled.to_string();
                 }
                 PdfEvent::Failure(error) => {
+                    self.office_import_stopped();
+                    self.compare_stopped();
+                    self.file_search.pending_page = None;
                     self.recoloring = None;
                     self.replacement.applying = None;
                     self.object_failure();
@@ -688,6 +857,13 @@ impl Reader {
                     self.after_save = None;
                     self.quit_after_tab_change = false;
                     self.recovery.opening = None;
+                    if let Some(draft) = &mut self.draft
+                        && matches!(draft.target, TextTarget::Form { .. })
+                    {
+                        // Enter gives up focus while the PDF worker validates.
+                        // Return to the original input without losing the draft.
+                        draft.focus = true;
+                    }
                     self.error = Some(error);
                 }
             }
@@ -703,6 +879,10 @@ impl Reader {
     }
 
     fn replace_info(&mut self, info: Option<Info>) {
+        #[cfg(windows)]
+        {
+            self.printing = None;
+        }
         if let (Some(id), Some(info)) = (self.active_tab, info.as_ref()) {
             self.recovery.sync_warning(id, &info.backup);
         }
@@ -722,6 +902,27 @@ impl Reader {
             }
             return;
         }
+        self.organizer = None;
+        self.tools.optimize = None;
+        self.tools.office_export = None;
+        self.designer.advanced = None;
+        self.reading.leave_column();
+        let switched = self.keyboard.switching.take();
+        self.keyboard = Default::default();
+        if let Some(id) = switched
+            && Some(id) == next_id
+        {
+            self.keyboard.wanted = self
+                .tabs
+                .iter()
+                .position(|t| t.id == id)
+                .map(FocusTarget::Tab);
+        }
+        #[cfg(windows)]
+        self.speech.close();
+        self.comments = Default::default();
+        self.marks.dismiss();
+        self.tools.privacy = None;
         self.pending_link = None;
         self.website = None;
         self.focus_form = None;
@@ -742,6 +943,7 @@ impl Reader {
             tab.scroll = self.restored_scroll.unwrap_or(self.scroll_offset);
             tab.view = self.page_view;
             tab.continuous = self.continuous;
+            tab.facing = self.facing;
         }
         self.active_tab = next_id;
         self.replace_info(active.map(|(_, info)| info));
@@ -752,7 +954,7 @@ impl Reader {
         self.fit = Fit::Page;
         self.history = History::default();
         self.pending_place = None;
-        self.zoom_step = 1.;
+        self.zoom_controls = Default::default();
         self.zoom = 1.0;
         self.page_view = None;
         self.restored_scroll = None;
@@ -768,6 +970,7 @@ impl Reader {
                 self.pending_place = tab.pending_place.take();
                 self.zoom = tab.zoom;
                 self.continuous = tab.continuous;
+                self.facing = tab.facing;
                 self.restored_scroll = Some(tab.scroll);
                 self.page_view = tab.view;
             } else {
@@ -777,6 +980,7 @@ impl Reader {
                     self.panel = Panel::Pages;
                 }
                 self.continuous = self.default_continuous;
+                self.facing = Facing::default();
                 if let Some(path) = &info.path {
                     resume = self.library.opened(path);
                 }
@@ -792,6 +996,7 @@ impl Reader {
                     scroll: Vec2::ZERO,
                     view: None,
                     continuous: self.continuous,
+                    facing: self.facing,
                 });
             }
         }
@@ -804,6 +1009,7 @@ impl Reader {
         if let Some(mut place) = resume {
             if self.force_view {
                 place.continuous = self.default_continuous;
+                place.facing = Facing::default();
             }
             self.restore_place(place);
         }
@@ -814,6 +1020,12 @@ impl Reader {
     }
 
     fn invalidate_rendering(&mut self, refresh: pdf::Refresh) {
+        self.keyboard.caret = None;
+        #[cfg(windows)]
+        self.speech.stop();
+        self.reading.refresh_column();
+        self.picture = None;
+        self.snapshot_start = None;
         self.menu_annotation = None;
         self.object_tool = Default::default();
         self.selected_annotation = None;
@@ -869,8 +1081,17 @@ impl Reader {
         let last = (self.count() - 1).max(0);
         let page = page.clamp(0, last);
         if page != self.page {
+            self.cancel_box_drag();
+            self.keyboard.page_changed();
+            #[cfg(windows)]
+            self.speech.changing_page(page);
+            self.reading.refresh_column();
             self.page = page;
-            if !self.continuous || !self.selection.is_some_and(|s| s.pages().contains(&page)) {
+            self.picture = None;
+            self.snapshot_start = None;
+            if !(self.continuous || self.facing.enabled)
+                || !self.selection.is_some_and(|s| s.pages().contains(&page))
+            {
                 self.selection = None;
             }
             self.menu_annotation = None;
@@ -879,7 +1100,7 @@ impl Reader {
             self.annotation_drag = None;
             if !self.continuous {
                 self.page_text.retain(|index, _| index.abs_diff(page) <= 2);
-                self.retain_nearby(page as usize..page as usize + 1);
+                self.retain_nearby(self.facing.row(page as usize, self.count() as usize));
             }
             self.update_search_marks();
         }
@@ -889,9 +1110,10 @@ impl Reader {
         if !self.busy
             && let Some(file) = rfd::FileDialog::new()
                 .add_filter("PDF", &["pdf"])
+                .add_filter("Office 文件轉 PDF", &["docx", "xlsx", "pptx"])
                 .pick_file()
         {
-            self.request(Request::Open(file));
+            self.open_document_path(file);
         }
     }
 
@@ -939,6 +1161,8 @@ impl Reader {
         if self.busy || self.info.is_none() {
             return;
         }
+        #[cfg(windows)]
+        self.speech.stop();
         if self.dirty() {
             self.intent = Some(Intent::CloseTab);
         } else {
@@ -956,6 +1180,8 @@ impl Reader {
     }
 
     fn quit(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        self.speech.stop();
         if self.dirty() {
             self.intent = Some(Intent::Quit);
         } else if let Some(tab) = self
@@ -971,9 +1197,26 @@ impl Reader {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.cancel_zoom_entry(ctx) {
+            return;
+        }
+        #[cfg(windows)]
+        if self.speech_control_keys(ctx) {
+            return;
+        }
+        if self.fullscreen_keys(ctx) {
+            return;
+        }
         let key = |key| ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, key));
         if key(Key::N) {
             self.start_paper(false);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
+            self.open_organizer(organizer::Mode::Reorder);
             return;
         }
         if key(Key::O) {
@@ -991,12 +1234,20 @@ impl Reader {
         if self.info.is_none() || self.busy {
             return;
         }
+        if self.reading_keys(ctx) {
+            return;
+        }
+        #[cfg(windows)]
+        if self.speech_shortcuts(ctx) {
+            return;
+        }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F6)) && self.has_fields() {
+            self.reading.leave_column();
             self.set_tool(PageTool::Select);
             self.focus_form = Some(FormFocus::First);
             return;
         }
-        if self.advance_form_page(ctx) {
+        if !self.reading.single_column() && self.advance_form_page(ctx) {
             return;
         }
         #[cfg(windows)]
@@ -1004,22 +1255,13 @@ impl Reader {
             self.print();
             return;
         }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Tab))
-            && let Some(index) = self
-                .tabs
-                .iter()
-                .position(|tab| Some(tab.id) == self.active_tab)
-            && self.tabs.len() > 1
-        {
-            let next = self.tabs[(index + 1) % self.tabs.len()].id;
-            self.request(Request::SelectTab(next));
-            return;
-        }
         if key(Key::H) {
+            self.reading.leave_column();
             self.open_replace();
             return;
         }
         if key(Key::F) {
+            self.keyboard.caret = None;
             self.panel = Panel::Search;
             self.focus_search = true;
             return;
@@ -1034,7 +1276,21 @@ impl Reader {
             }
             return;
         }
+        if self.tool == PageTool::Mark
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.set_tool(PageTool::Select);
+            self.status.clear();
+            return;
+        }
+        if self.tool == PageTool::Snapshot
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.cancel_snapshot();
+            return;
+        }
         if self.panel == Panel::Search
+            && !Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.reset_search();
@@ -1047,7 +1303,24 @@ impl Reader {
             && ctx
                 .memory(|m| m.focused())
                 .is_some_and(|id| TextEdit::load_state(ctx, id).is_some());
+        if self.reading.single_column() {
+            self.column_shortcuts(ctx, typing);
+            return;
+        }
         if !typing && !Popup::is_any_open(ctx) {
+            let copy = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Copy))
+            });
+            // egui-winit maps Ctrl+Shift+C to Copy, too.
+            if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C)
+                    || (copy && i.modifiers.command && i.modifiers.shift)
+            }) {
+                self.toggle_snapshot();
+                return;
+            }
             if self.navigation_keys(ctx) {
                 return;
             }
@@ -1083,23 +1356,23 @@ impl Reader {
                     self.report_no_text();
                 }
             }
-            let copy = ctx.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Copy))
-            });
-            if (copy || key(Key::C)) && self.selection.is_some() {
-                self.copy_selection(ctx);
+            if copy || key(Key::C) {
+                if self.selection.is_some() {
+                    self.copy_selection(ctx);
+                } else if let Some(picture) = self.selected_picture() {
+                    self.request_image(ImageSource::Picture(picture));
+                }
             }
             if ctx.input(|input| input.key_pressed(Key::Escape)) {
                 self.selection = None;
                 self.set_tool(PageTool::Select);
             }
             if key(Key::Plus) || key(Key::Equals) {
-                self.zoom_step *= 1.25;
+                self.zoom_by(1.25);
             } else if key(Key::Minus) {
-                self.zoom_step /= 1.25;
+                self.zoom_by(0.8);
+            } else if key(Key::Num1) {
+                self.zoom_to(1.);
             } else if key(Key::Num0) {
                 self.fit_page();
             }
@@ -1112,10 +1385,10 @@ impl Reader {
                 self.request(Request::Undo);
             }
             if ctx.input(|input| input.key_pressed(Key::PageDown)) {
-                self.navigate(self.page + 1);
+                self.turn_row(true);
             }
             if ctx.input(|input| input.key_pressed(Key::PageUp)) {
-                self.navigate(self.page - 1);
+                self.turn_row(false);
             }
         }
     }
@@ -1168,14 +1441,6 @@ impl Reader {
         false
     }
 
-    #[cfg(windows)]
-    fn print(&mut self) {
-        self.request(Request::Print {
-            owner: self.window,
-            current: self.page,
-        });
-    }
-
     fn toolbar(&mut self, ctx: &Context) {
         let colors = Palette::current(ctx);
         TopBottomPanel::top("command_bar")
@@ -1196,6 +1461,10 @@ impl Reader {
                         self.redaction_bar(ui, colors);
                         return;
                     }
+                    if self.count() > 0 && ctx.content_rect().width() < 750. {
+                        ui.spacing_mut().button_padding.x = 7.;
+                        ui.spacing_mut().item_spacing.x = 5.;
+                    }
                     if self.count() > 0
                         && ui
                             .add_enabled(!self.busy, button("開啟 PDF"))
@@ -1213,6 +1482,9 @@ impl Reader {
                             self.save(false);
                         }
                         ui.menu_button("檔案", |ui| {
+                            if ctx.content_rect().height() < 520. {
+                                ui.spacing_mut().item_spacing.y = 5.;
+                            }
                             self.library_button(ui, true);
                             self.recovery_button(ui, true);
                             ui.separator();
@@ -1226,12 +1498,24 @@ impl Reader {
                             }
                             #[cfg(windows)]
                             if ui
-                                .add_enabled(!self.busy && self.access().print, button("列印"))
+                                .add_enabled(!self.busy && self.access().print, button("列印預覽…"))
                                 .on_hover_text("Ctrl+P")
                                 .clicked()
                             {
                                 ui.close();
                                 self.print();
+                            }
+                            #[cfg(windows)]
+                            if ui
+                                .add_enabled(!self.busy && self.access().print, button("直接列印…"))
+                                .on_hover_text("直接開啟 Windows 一般列印對話方塊")
+                                .clicked()
+                            {
+                                ui.close();
+                                self.request(Request::Print {
+                                    owner: self.window,
+                                    current: self.page,
+                                });
                             }
                             if ui.add_enabled(!self.busy, button("另存新檔")).clicked() {
                                 ui.close();
@@ -1248,6 +1532,10 @@ impl Reader {
                                 ui.close();
                                 self.choose_images();
                             }
+                            self.office_import_button(ui);
+                            self.compare_button(ui);
+                            #[cfg(windows)]
+                            self.restricted_button(ui, true);
                         });
                         ui.separator();
                         if ui.selectable_label(!self.editing, "閱讀").clicked() {
@@ -1261,11 +1549,39 @@ impl Reader {
                             )
                             .clicked()
                         {
+                            self.reading.leave_column();
                             self.editing = true;
+                        }
+                        let label = if ctx.content_rect().width() < 750.0 {
+                            "整理"
+                        } else {
+                            "整理頁面"
+                        };
+                        if ui
+                            .add_enabled(self.can_organize(), button(label))
+                            .on_hover_text("重排、合併或分割頁面 · Ctrl+Shift+O")
+                            .on_disabled_hover_text(
+                                "請先關閉對話框，受保護或已簽署的文件不支援整理",
+                            )
+                            .clicked()
+                        {
+                            self.open_organizer(organizer::Mode::Reorder);
                         }
                         self.tools_menu(ui);
                     }
                     if self.count() == 0 {
+                        ui.menu_button("檔案", |ui| {
+                            if ui.add_enabled(!self.busy, button("開啟 PDF")).clicked() {
+                                ui.close();
+                                self.choose_file();
+                            }
+                            self.office_import_button(ui);
+                            self.compare_button(ui);
+                            #[cfg(windows)]
+                            self.restricted_button(ui, true);
+                        });
+                        #[cfg(windows)]
+                        self.restricted_button(ui, false);
                         self.library_button(ui, false);
                         self.recovery_button(ui, false);
                     }
@@ -1279,9 +1595,10 @@ impl Reader {
                                     ui.close();
                                 }
                             }
+                            self.reading_options(ui);
                         });
                         if self.count() > 0
-                            && ui.available_width() >= 80.0
+                            && ui.available_width() >= 53.0
                             && ui.button("搜尋").on_hover_text("Ctrl+F").clicked()
                         {
                             self.panel = Panel::Search;
@@ -1298,6 +1615,10 @@ impl Reader {
                 .frame(surface(colors.surface, 12, colors.border))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        if ui.available_width() < 680. {
+                            ui.spacing_mut().button_padding.x = 6.;
+                            ui.spacing_mut().item_spacing.x = 4.;
+                        }
                         if ui
                             .button(if self.panel == Panel::Hidden {
                                 "顯示頁面"
@@ -1312,7 +1633,7 @@ impl Reader {
                                 Panel::Hidden
                             };
                         }
-                        let show_history = ui.available_width() > 735. && self.redactions.is_none();
+                        let show_history = ui.available_width() > 790. && self.redactions.is_none();
                         if show_history {
                             ui.separator();
                             self.travel_buttons(ui, false);
@@ -1323,12 +1644,21 @@ impl Reader {
                         }
                         let mut page_number = self.page + 1;
                         let count = self.count();
-                        if ui
-                            .add(DragValue::new(&mut page_number).range(1..=count).speed(0.1))
-                            .on_hover_text("頁碼")
-                            .changed()
-                        {
+                        self.keyboard.prepare_page_input(ui);
+                        let input = ui
+                            .add(
+                                DragValue::new(&mut page_number)
+                                    .range(1..=count)
+                                    .speed(0.1)
+                                    .update_while_editing(false),
+                            )
+                            .on_hover_text("前往頁碼 · Ctrl+G");
+                        keyboard::named(&input, "前往頁碼", "Ctrl+G");
+                        if input.changed() {
                             self.navigate(page_number - 1);
+                        }
+                        if input.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+                            self.reading_focus();
                         }
                         ui.label(RichText::new(format!("/ {count}")).color(colors.muted));
                         if ui
@@ -1338,27 +1668,20 @@ impl Reader {
                             self.navigate(self.page + 1);
                         }
                         ui.separator();
-                        if ui.button("−").on_hover_text("縮小").clicked() {
-                            self.zoom_step /= 1.25;
+                        if self.reading.single_column() {
+                            self.column_controls(ui);
+                            return;
                         }
-                        if ui.button("+").on_hover_text("放大").clicked() {
-                            self.zoom_step *= 1.25;
-                        }
-                        if ui
-                            .selectable_label(self.fit == Fit::Page, "全頁")
-                            .on_hover_text("配合視窗顯示全頁")
-                            .clicked()
-                        {
-                            self.fit_page();
-                        }
-                        if ui
-                            .selectable_label(self.fit == Fit::Width, "頁寬")
-                            .on_hover_text("配合視窗寬度 · Ctrl+2")
-                            .clicked()
-                        {
-                            self.fit_width();
+                        self.zoom_toolbar(ui);
+                        let inline_fit = ui.available_width() >= 168.;
+                        if inline_fit {
+                            self.fit_buttons(ui, false);
                         }
                         ui.menu_button("檢視", |ui| {
+                            if !inline_fit {
+                                self.fit_buttons(ui, true);
+                                ui.separator();
+                            }
                             if !show_history && self.redactions.is_none() {
                                 self.travel_buttons(ui, true);
                                 ui.separator();
@@ -1375,32 +1698,48 @@ impl Reader {
                                 self.focus_form = Some(FormFocus::First);
                                 ui.close();
                             }
+                            ui.horizontal(|ui| {
+                                self.column_button(ui);
+                                #[cfg(windows)]
+                                self.speech_button(ui, true);
+                                self.caret_button(ui);
+                            });
+                            self.reading_menu(ui);
                             if ui
-                                .selectable_value(&mut self.continuous, false, "單頁")
-                                .changed()
-                                || ui
-                                    .selectable_value(&mut self.continuous, true, "連續捲動")
-                                    .changed()
+                                .add_enabled(
+                                    !self.busy && self.redactions.is_none(),
+                                    button("全螢幕閱讀"),
+                                )
+                                .on_hover_text("F11 或 Ctrl+L · Esc 返回")
+                                .clicked()
                             {
-                                self.reset_scroll = self.page_view.is_none();
-                                self.restored_scroll = None;
                                 ui.close();
+                                self.enter_fullscreen(ctx);
                             }
+                            ui.separator();
+                            self.image_menu(ui);
                         });
                         if !self.busy
                             && self.redactions.is_none()
                             && self.access().copy
                             && ui.available_width() >= 112.0
                             && ui
-                                .button(if self.selection.is_some() {
-                                    "複製所選文字"
-                                } else {
-                                    "複製本頁文字"
-                                })
+                                .button(
+                                    if self.selected_picture().is_some() && self.selection.is_none()
+                                    {
+                                        "複製圖片"
+                                    } else if self.selection.is_some() {
+                                        "複製所選文字"
+                                    } else {
+                                        "複製本頁文字"
+                                    },
+                                )
                                 .clicked()
                         {
                             if self.selection.is_some() {
                                 self.copy_selection(ctx);
+                            } else if let Some(picture) = self.selected_picture() {
+                                self.request_image(ImageSource::Picture(picture));
                             } else {
                                 self.send(Request::CopyText(self.page));
                             }
@@ -1422,7 +1761,7 @@ impl Reader {
             .show(ctx, |ui| {
                 ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for tab in &self.tabs {
+                        for (index, tab) in self.tabs.iter().enumerate() {
                             let active = Some(tab.id) == self.active_tab;
                             let (title, dirty) = if active && let Some(info) = &self.info {
                                 (document_title(info), info.dirty)
@@ -1454,6 +1793,14 @@ impl Reader {
                                     )
                                 })
                                 .inner;
+                            self.keyboard.tab(
+                                &response,
+                                index,
+                                self.tabs.len(),
+                                title,
+                                dirty,
+                                active,
+                            );
                             if response.clicked() && !active {
                                 selected = Some(tab.id);
                             }
@@ -1461,10 +1808,15 @@ impl Reader {
                                 if self.reset_scroll {
                                     response.scroll_to_me(None);
                                 }
-                                close |= ui
+                                let close_tab = ui
                                     .add_enabled(!self.busy, button("×"))
-                                    .on_hover_text("關閉目前分頁（Ctrl+W）")
-                                    .clicked();
+                                    .on_hover_text("關閉目前分頁（Ctrl+W）");
+                                keyboard::named(
+                                    &close_tab,
+                                    &format!("關閉分頁 · {title}"),
+                                    "Ctrl+W",
+                                );
+                                close |= close_tab.clicked();
                             }
                         }
                     });
@@ -1481,7 +1833,7 @@ impl Reader {
         self.fit = Fit::Page;
         self.pending_place = None;
         self.restored_scroll = None;
-        self.zoom_step = 1.;
+        self.zoom_controls = Default::default();
         self.zoom = 1.0;
         self.reset_scroll = true;
     }
@@ -1542,6 +1894,10 @@ impl Reader {
                     {
                         ui.add(Label::new(RichText::new(error).color(colors.error)).truncate())
                             .on_hover_text(error);
+                    } else if self.tool == PageTool::Snapshot {
+                        ui.add(Label::new("拖曳框選快照，放開即複製 · Esc 取消").truncate());
+                    } else if self.picture.is_some() && self.status.is_empty() {
+                        ui.label("已選取圖片 · 按 Ctrl+C 複製");
                     } else if !self.status.is_empty() {
                         ui.add(Label::new(&self.status).truncate())
                             .on_hover_text(&self.status);
@@ -1551,14 +1907,6 @@ impl Reader {
                         let name = document_title(info);
                         ui.add(Label::new(RichText::new(name).color(colors.muted)).truncate());
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.info.is_some() && self.fit == Fit::Manual {
-                            ui.label(
-                                RichText::new(format!("{:.0}%", self.zoom * 100.0))
-                                    .color(colors.muted),
-                            );
-                        }
-                    });
                 });
             });
     }
@@ -1572,25 +1920,37 @@ impl Reader {
         SidePanel::left("pages")
             .resizable(false)
             .show_separator_line(false)
-            .exact_width(if self.panel != Panel::Pages {
-                218.0
-            } else {
-                148.0
+            .exact_width(match self.panel {
+                Panel::Pages => 148.,
+                Panel::Comments => 278.,
+                _ => 218.,
             })
             .frame(surface(colors.sidebar, 12, colors.border))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.panel == Panel::Pages, "頁面")
-                        .clicked()
-                    {
-                        self.panel = Panel::Pages;
-                    }
-                    if ui
-                        .selectable_label(self.panel == Panel::Outline, "目錄")
-                        .clicked()
-                    {
-                        self.panel = Panel::Outline;
+                    ui.spacing_mut().button_padding.x = 3.;
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    for (tab, label) in [
+                        (Panel::Pages, "頁面"),
+                        (Panel::Outline, "目錄"),
+                        (Panel::Comments, "批註"),
+                    ] {
+                        let response =
+                            ui.selectable_label(self.panel == tab, RichText::new(label).size(15.));
+                        let response = match tab {
+                            Panel::Pages => {
+                                keyboard::named(&response, "頁面縮圖", "F4");
+                                response.on_hover_text("頁面縮圖 · F4")
+                            }
+                            Panel::Outline => {
+                                keyboard::named(&response, "文件目錄", "F5");
+                                response.on_hover_text("文件目錄 · F5")
+                            }
+                            _ => response,
+                        };
+                        if response.clicked() {
+                            self.panel = tab;
+                        }
                     }
                 });
                 ui.separator();
@@ -1598,6 +1958,7 @@ impl Reader {
                     Panel::Pages => thumbnail = self.thumbnails(ui),
                     Panel::Search => self.search_panel(ui),
                     Panel::Outline => self.outline(ui),
+                    Panel::Comments => self.comments_panel(ui),
                     Panel::Hidden => {}
                 }
             });
@@ -1611,14 +1972,33 @@ impl Reader {
         let mut target = None;
         let mut rename = None;
         let mut operation = None;
+        let shown = comments::bookmark_filter(ui, &mut self.comments.outline, info);
+        self.keyboard.bookmarks = shown
+            .iter()
+            .filter(|&&pos| info.outline[pos].page.is_some())
+            .count();
+        let mut row = 0;
         let add = self.editing && ui.add_enabled(!self.busy, button("新增本頁書籤")).clicked();
         ScrollArea::vertical()
             .id_salt("pdf_outline")
+            .animated(false)
             .show(ui, |ui| {
-                if info.outline.is_empty() {
-                    ui.label("此文件沒有內嵌目錄");
+                if self.keyboard.bookmarks == 0 {
+                    let message = if info.outline.is_empty() {
+                        "此文件沒有內嵌目錄"
+                    } else {
+                        "沒有可導覽的書籤"
+                    };
+                    let empty = ui.add(
+                        Label::new(message)
+                            .selectable(false)
+                            .sense(Sense::focusable_noninteractive()),
+                    );
+                    keyboard::named(&empty, message, "");
+                    self.keyboard.track(&empty, FocusTarget::Bookmark(0));
                 }
-                for (position, item) in info.outline.iter().enumerate() {
+                for position in shown {
+                    let item = &info.outline[position];
                     ui.push_id(item.index, |ui| {
                         ui.horizontal(|ui| {
                             ui.add_space((item.depth as f32 * 13.0).min(54.0));
@@ -1679,11 +2059,22 @@ impl Reader {
                                 });
                             }
                             if let Some(page) = item.page {
-                                if ui
+                                let response = ui
                                     .add(Button::new(&item.title).frame(false).truncate())
-                                    .on_hover_text(format!("{} · 第 {} 頁", item.title, page + 1))
-                                    .clicked()
-                                {
+                                    .on_hover_text(format!("{} · 第 {} 頁", item.title, page + 1));
+                                self.keyboard.track(&response, FocusTarget::Bookmark(row));
+                                keyboard::named(
+                                    &response,
+                                    &format!(
+                                        "{} · 第 {} 頁 · 第 {} 層",
+                                        item.title,
+                                        page + 1,
+                                        item.depth + 1
+                                    ),
+                                    "",
+                                );
+                                row += 1;
+                                if response.clicked() {
                                     target = Some(page);
                                 }
                             } else {
@@ -1728,107 +2119,118 @@ impl Reader {
     }
 
     fn thumbnails(&mut self, ui: &mut Ui) -> Option<Render> {
+        const HEIGHT: f32 = 143.;
         let mut next = None;
         let colors = Palette::current(ui.ctx());
         let width = ui.available_width();
         let count = self.count() as usize;
-        ScrollArea::vertical()
-            .id_salt("thumbnails")
-            .show_rows(ui, 143.0, count, |ui, rows| {
-                for page in rows {
-                    let page = page as i32;
-                    let key = Render {
-                        page,
-                        width: THUMB_WIDTH,
-                    };
-                    let dragging_allowed = self.editing && !self.busy;
-                    let (area, response) = ui.allocate_exact_size(
-                        vec2(width, 143.0),
-                        if dragging_allowed {
-                            Sense::click_and_drag()
-                        } else {
-                            Sense::click()
-                        },
-                    );
-                    response.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, true, format!("第 {} 頁", page + 1))
-                    });
-                    let selected = self.page == page;
-                    let painter = ui.painter();
-                    if selected || response.hovered() {
-                        painter.rect_filled(area, 6.0, colors.selection);
-                    }
-                    if selected || response.has_focus() {
-                        painter.rect_stroke(
-                            area,
-                            6.0,
-                            Stroke::new(1.0_f32, colors.accent),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    let preview = Rect::from_center_size(
-                        pos2(area.center().x, area.min.y + 60.0),
-                        vec2(82.0, 108.0),
-                    );
-                    if let Some(texture) = self.textures.get(&key) {
-                        let paper = scale_to(preview, texture.size_vec2());
-                        paint_page(painter, paper, texture, colors.border);
-                        self.paint_redactions(painter, page, paper);
-                    } else {
-                        painter.rect_filled(preview, 2.0, Color32::WHITE);
-                        if next.is_none() && !self.failed.contains(&key) {
-                            next = Some(key);
-                        }
-                    }
-                    painter.text(
-                        pos2(area.center().x, area.min.y + 129.0),
-                        Align2::CENTER_CENTER,
-                        (page + 1).to_string(),
-                        FontId::proportional(13.0),
-                        if selected {
-                            colors.accent
-                        } else {
-                            colors.muted
-                        },
-                    );
-                    if response.clicked() {
-                        self.navigate(page);
-                    }
+        let stride = HEIGHT + ui.spacing().item_spacing.y;
+        let turn = self.keyboard.take_thumbnail_reveal();
+        let mut scroll = ScrollArea::vertical().id_salt("thumbnails").animated(!turn);
+        if let Some(FocusTarget::Thumbnail(row)) = self.keyboard.wanted {
+            scroll = scroll.vertical_scroll_offset((row as f32 * stride - 12.).max(0.));
+        }
+        scroll.show_rows(ui, HEIGHT, count, |ui, rows| {
+            if turn {
+                // The user may have scrolled far past this virtual row.
+                // Reveal its bounds without giving it the passage's focus.
+                let y = (self.page as f32 - rows.start as f32) * stride;
+                let top = ui.max_rect().min + vec2(0., y);
+                ui.scroll_to_rect(Rect::from_min_size(top, vec2(width, HEIGHT)), None);
+            }
+            for page in rows {
+                let page = page as i32;
+                let key = Render {
+                    page,
+                    width: THUMB_WIDTH,
+                };
+                let dragging_allowed = self.editing && !self.busy;
+                let (area, response) = ui.allocate_exact_size(
+                    vec2(width, HEIGHT),
                     if dragging_allowed {
-                        response.dnd_set_drag_payload(page);
-                        if let Some(source) = response.dnd_release_payload::<i32>()
-                            && *source != page
-                        {
-                            self.request(Request::Edit(*source, Edit::Move(page)));
-                        }
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    },
+                );
+                response.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::Button, true, format!("第 {} 頁", page + 1))
+                });
+                let selected = self.page == page;
+                self.keyboard
+                    .track(&response, FocusTarget::Thumbnail(page as usize));
+                ui.ctx()
+                    .accesskit_node_builder(response.id, |node| node.set_selected(selected));
+                let painter = ui.painter();
+                if selected || response.hovered() {
+                    painter.rect_filled(area, 6.0, colors.selection);
+                }
+                if selected || response.has_focus() {
+                    painter.rect_stroke(
+                        area,
+                        6.0,
+                        Stroke::new(1.0_f32, colors.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+                let preview = Rect::from_center_size(
+                    pos2(area.center().x, area.min.y + 60.0),
+                    vec2(82.0, 108.0),
+                );
+                if let Some(texture) = self.textures.get(&key) {
+                    let paper = scale_to(preview, texture.size_vec2());
+                    paint_page(painter, paper, texture, colors.border);
+                    self.paint_redactions(painter, page, paper);
+                } else {
+                    painter.rect_filled(preview, 2.0, Color32::WHITE);
+                    if next.is_none() && !self.failed.contains(&key) {
+                        next = Some(key);
                     }
                 }
-            });
+                painter.text(
+                    pos2(area.center().x, area.min.y + 129.0),
+                    Align2::CENTER_CENTER,
+                    (page + 1).to_string(),
+                    FontId::proportional(13.0),
+                    if selected {
+                        colors.accent
+                    } else {
+                        colors.muted
+                    },
+                );
+                if response.clicked() {
+                    self.navigate(page);
+                }
+                if dragging_allowed {
+                    response.dnd_set_drag_payload(page);
+                    if let Some(source) = response.dnd_release_payload::<i32>()
+                        && *source != page
+                    {
+                        self.request(Request::Edit(*source, Edit::Move(page)));
+                    }
+                }
+            }
+        });
         next.filter(|_| !self.pending.iter().any(|key| key.width == THUMB_WIDTH))
     }
 
-    fn layout_offset(&mut self, bounds: Rect, viewport: Vec2, start: Vec2) -> Option<Vec2> {
+    fn layout_offset(&mut self, next: PageView, start: Vec2) -> Option<Vec2> {
         let saved = self.restored_scroll.take();
         if let Some(place) = self.pending_place.take() {
             self.reset_scroll = false;
-            return Some(place.offset(bounds, viewport));
+            return Some(place.offset(next.bounds, next.viewport));
         }
         if std::mem::take(&mut self.reset_scroll) && saved.is_none() {
             return Some(start);
         }
-        let next = PageView {
-            index: self.page,
-            bounds,
-            viewport,
-        };
         if let Some(previous) = self.page_view.filter(|v| v.index == self.page) {
-            if previous.bounds != bounds || previous.viewport != viewport {
+            if previous.bounds != next.bounds || previous.viewport != next.viewport {
                 let old_offset = saved.unwrap_or(self.scroll_offset);
                 if self.fit == Fit::Width && (old_offset.y - previous.bounds.top() + 20.).abs() < 2.
                 {
                     return Some(start);
                 }
-                return Some(next.adjusted(previous, saved.unwrap_or(self.scroll_offset)));
+                return Some(next.adjusted(previous, old_offset, self.fit == Fit::Percent));
             }
         } else if self.page_view.is_none() && saved.is_none() {
             return Some(start);
@@ -1837,6 +2239,10 @@ impl Reader {
     }
 
     fn canvas(&mut self, ctx: &Context) {
+        if self.box_anchor.is_some() && (self.busy || self.canvas_blocked(ctx)) {
+            self.cancel_box_drag();
+        }
+        let previous_magnification = self.magnification();
         let colors = Palette::current(ctx);
         CentralPanel::default()
             .frame(Frame::new().fill(colors.workspace))
@@ -1845,15 +2251,31 @@ impl Reader {
                     self.home(ui, ctx);
                     return;
                 }
+                if self.reading.single_column() {
+                    if self.editing
+                        || self.redactions.is_some()
+                        || self.find.reveal
+                        || self.focus_form.is_some()
+                        || self.tool != PageTool::Select
+                    {
+                        self.reading.leave_column();
+                    } else {
+                        self.column_canvas(ui);
+                        return;
+                    }
+                }
                 let viewport = ui.available_rect_before_wrap();
-                if self.continuous {
+                if self.continuous || self.facing.enabled {
                     self.continuous_canvas(ui, viewport, colors);
                     return;
                 }
                 self.queue_text(self.page);
                 // Using the fallback aspect even once changes the restored
                 // scroll offset on every single-page reopen.
-                if self.pending_place.is_some()
+                if (self.pending_place.is_some()
+                    || self.fit == Fit::Percent
+                    || self.zoom_requested())
+                    && self.pdf_size().is_none()
                     && self.pending_text.is_some()
                     && !self.page_text.contains_key(&self.page)
                 {
@@ -1861,9 +2283,9 @@ impl Reader {
                     return;
                 }
                 let available = (viewport.size() - vec2(40.0, 38.0)).max(vec2(80.0, 80.0));
-                let aspect = self
-                    .active_text()
-                    .map(|layer| layer.size.x / layer.size.y)
+                let pdf_size = self.pdf_size();
+                let aspect = pdf_size
+                    .map(|size| size.x / size.y)
                     .filter(|aspect| aspect.is_finite() && *aspect > 0.0)
                     .or_else(|| {
                         self.textures.iter().find_map(|(key, texture)| {
@@ -1873,39 +2295,42 @@ impl Reader {
                     })
                     .unwrap_or(0.707);
                 let fitting = available.x.min(available.y * aspect).max(80.0);
+                let normal = pdf_size.map_or(595., |size| size.x) * POINT_SCALE;
                 let previous_width = match self.fit {
                     Fit::Page => fitting,
                     Fit::Width => available.x,
                     Fit::Manual => fitting * self.zoom,
+                    Fit::Percent => normal * self.zoom,
                 };
                 let (gesture, pointer) = self.canvas_gesture(ctx, viewport);
-                let step = std::mem::replace(&mut self.zoom_step, 1.0);
-                let factor = step * gesture;
-                let prior = Rect::from_min_size(
-                    page_origin(viewport.width(), previous_width).to_pos2(),
-                    vec2(previous_width, previous_width / aspect),
-                );
-                let mut offset = self.layout_offset(prior, viewport.size(), Vec2::ZERO);
-                if factor.is_finite() && factor > 0.0 && factor != 1.0 {
-                    let before = previous_width / fitting;
-                    self.fit = Fit::Manual;
-                    self.zoom = (before * factor).clamp(0.25, 8.0);
-                    let old_size = vec2(previous_width, previous_width / aspect);
-                    let new_size = vec2(fitting * self.zoom, fitting * self.zoom / aspect);
-                    let anchor = pointer.unwrap_or_else(|| viewport.center()) - viewport.min;
-                    offset = Some(zoom_scroll_offset(
-                        viewport.width(),
-                        old_size,
-                        new_size,
-                        offset.unwrap_or(self.scroll_offset),
-                        anchor,
-                    ));
-                }
-                let width = if self.fit == Fit::Manual {
-                    fitting * self.zoom
-                } else {
-                    previous_width
+                let prior = PageView {
+                    index: self.page,
+                    viewport: viewport.size(),
+                    bounds: Rect::from_min_size(
+                        page_origin(viewport.width(), previous_width).to_pos2(),
+                        vec2(previous_width, previous_width / aspect),
+                    ),
                 };
+                let mut offset = self.layout_offset(prior, Vec2::ZERO);
+                let mut width = previous_width;
+                if self.apply_zoom(gesture, previous_width / normal) {
+                    width = normal * self.zoom;
+                    let old_size = prior.bounds.size();
+                    let new_size = vec2(width, width / aspect);
+                    let scroll = offset.unwrap_or(self.scroll_offset);
+                    offset = Some(if let Some(pointer) = pointer {
+                        zoom_scroll_offset(
+                            viewport.width(),
+                            old_size,
+                            new_size,
+                            scroll,
+                            pointer - viewport.min,
+                        )
+                    } else {
+                        let origin = page_origin(viewport.width(), width).to_pos2();
+                        prior.zoom_offset(Rect::from_min_size(origin, new_size), scroll)
+                    });
+                }
                 let key = Render {
                     page: self.page,
                     width: render_width(width, ctx.pixels_per_point()),
@@ -1937,6 +2362,7 @@ impl Reader {
                     self.interact_page(ui, rect, &response);
                     self.track_selection(ui, viewport, rect, None);
                     self.draw_selection(ui.painter(), self.page, rect, colors);
+                    self.keyboard_page(ui, &response, self.page, rect);
                     self.draw_page_cursor(ui, self.page, rect, &response);
                     self.form_controls(ui, self.page, rect, colors);
                 });
@@ -1947,6 +2373,10 @@ impl Reader {
                     viewport: viewport.size(),
                 });
             });
+        // The toolbar precedes the canvas, even when the texture is cached.
+        if self.magnification() != previous_magnification {
+            ctx.request_repaint();
+        }
         // Wait until the source viewport has published its final scroll offset.
         if let Some(target) = self.pending_link.take() {
             self.follow_link(target);
@@ -1978,41 +2408,53 @@ impl Reader {
 
         let ctx = ui.ctx().clone();
         let (gesture, anchor) = self.canvas_gesture(&ctx, viewport);
-        let old_zoom = if self.fit == Fit::Manual {
-            self.zoom
-        } else {
-            1.0
-        };
-        let fit_width = self.fit == Fit::Width;
+        let layout = self
+            .facing
+            .layout(self.continuous, self.page as usize, self.page_sizes.len());
         let old_strip = self
             .strip
             .take()
-            .filter(|layout| {
-                layout.matches(self.page_sizes.len(), viewport.size(), old_zoom)
-                    && layout.fit_width == fit_width
-            })
+            .filter(|strip| strip.matches(&layout, viewport.size(), self.fit, self.zoom))
             .unwrap_or_else(|| {
-                PageStrip::for_view(&self.page_sizes, viewport.size(), old_zoom, fit_width)
+                PageStrip::for_view(
+                    &self.page_sizes,
+                    viewport.size(),
+                    self.fit,
+                    self.zoom,
+                    layout.clone(),
+                )
             });
-        let factor = std::mem::replace(&mut self.zoom_step, 1.0) * gesture;
-        let prior = old_strip.page(self.page as usize);
-        let mut offset = self.layout_offset(prior, viewport.size(), vec2(0., prior.top() - 20.));
-        let strip = if factor.is_finite() && factor > 0.0 && factor != 1.0 {
-            let base = if fit_width {
-                let point = anchor.unwrap_or_else(|| viewport.center()) - viewport.min;
-                let page = old_strip.page_at(offset.unwrap_or(self.scroll_offset).y + point.y);
-                old_strip.page(page).width() / (self.page_sizes[page].x * old_strip.fitting)
+        let prior = PageView {
+            index: self.page,
+            viewport: viewport.size(),
+            bounds: old_strip.page(self.page as usize),
+        };
+        let x = if self.facing.enabled {
+            let inset = ((viewport.width() - prior.bounds.width()) * 0.5).max(20.);
+            (prior.bounds.left() - inset).max(0.)
+        } else {
+            0.
+        };
+        let mut offset = self.layout_offset(prior, vec2(x, prior.bounds.top() - 20.));
+        let scroll = offset.unwrap_or(self.scroll_offset);
+        let point = anchor.map(|pos| pos - viewport.min);
+        let page = point.map_or(self.page as usize, |point| {
+            old_strip.hit((scroll + point).to_pos2())
+        });
+        let before = old_strip.page(page).width() / (self.page_sizes[page].x * POINT_SCALE);
+        let strip = if self.apply_zoom(gesture, before) {
+            let strip = PageStrip::for_view(
+                &self.page_sizes,
+                viewport.size(),
+                self.fit,
+                self.zoom,
+                layout,
+            );
+            offset = Some(if let Some(point) = point {
+                strip.anchored_offset(&old_strip, scroll, point)
             } else {
-                old_zoom
-            };
-            self.fit = Fit::Manual;
-            self.zoom = (base * factor).clamp(0.25, 8.0);
-            let strip = PageStrip::new(&self.page_sizes, viewport.size(), self.zoom);
-            offset = Some(strip.anchored_offset(
-                &old_strip,
-                offset.unwrap_or(self.scroll_offset),
-                anchor.unwrap_or_else(|| viewport.center()) - viewport.min,
-            ));
+                prior.zoom_offset(strip.page(page), scroll)
+            });
             strip
         } else {
             old_strip
@@ -2021,7 +2463,12 @@ impl Reader {
             offset = Some(hit);
         }
         let mut scroll = ScrollArea::both()
-            .id_salt(("continuous", self.active_tab))
+            .id_salt((
+                "continuous",
+                self.active_tab,
+                self.continuous,
+                self.facing.enabled,
+            ))
             .auto_shrink([false; 2]);
         if let Some(offset) = offset {
             scroll = scroll.scroll_offset(offset);
@@ -2031,7 +2478,11 @@ impl Reader {
         let view = scroll.show_viewport(ui, |ui, visible| {
             let (canvas, _) = ui.allocate_exact_size(strip.size, Sense::hover());
             self.queue_text(self.page);
-            for page in strip.visible(visible.expand(100.0)) {
+            let area = visible.expand(100.);
+            for page in strip
+                .visible(area)
+                .filter(|i| strip.page(*i).intersects(area))
+            {
                 let page_rect = strip.page(page).translate(canvas.min.to_vec2());
                 let page = page as i32;
                 let key = Render {
@@ -2054,6 +2505,9 @@ impl Reader {
                     && self.intent.is_none()
                     && (response.is_pointer_button_down_on()
                         || response.clicked()
+                        || (response.gained_focus()
+                            && !self.editing
+                            && self.tool == PageTool::Select)
                         || response.clicked_by(PointerButton::Secondary))
                 {
                     self.focus_page(page);
@@ -2063,28 +2517,39 @@ impl Reader {
                     self.interact_page(ui, page_rect, &response);
                 }
                 self.draw_selection(ui.painter(), page, page_rect, colors);
+                self.keyboard_page(ui, &response, page, page_rect);
                 self.draw_page_cursor(ui, page, page_rect, &response);
                 self.form_controls(ui, page, page_rect, colors);
             }
             self.track_selection(ui, viewport, canvas, Some(&strip));
         });
-        let scrolled = (view.state.offset.y - self.scroll_offset.y).abs() > 0.5;
-        if offset.is_none()
-            && scrolled
+        let delta = (view.state.offset - self.scroll_offset).abs();
+        let scrolled = delta.y > 0.5 || (self.facing.enabled && delta.x > 0.5);
+        let visible = Rect::from_min_size(view.state.offset.to_pos2(), view.inner_rect.size());
+        let gesture_moved_page = point.is_some()
+            && offset.is_some()
+            && (!strip.page(self.page as usize).intersects(visible)
+                || (self.facing.enabled
+                    && page != self.page as usize
+                    && strip.page(page).intersects(visible)));
+        if ((offset.is_none() && scrolled) || gesture_moved_page)
             && !self.busy
             && self.draft.is_none()
             && self.selecting.is_none()
             && !interacting_with_page
         {
-            self.focus_page(
-                strip.page_at(view.state.offset.y + view.inner_rect.height() * 0.25) as i32,
-            );
+            let active = if gesture_moved_page {
+                page
+            } else {
+                strip.reading_page(visible, self.page as usize)
+            };
+            self.focus_page(active as i32);
         }
         self.scroll_offset = view.state.offset;
-        let recently_visible = strip.visible(
-            Rect::from_min_size(self.scroll_offset.to_pos2(), view.inner_rect.size()).expand(160.0),
-        );
-        self.retain_nearby(recently_visible);
+        let nearby = visible.expand(160.);
+        self.retain_visible(strip.visible(nearby), |page| {
+            strip.page(page).intersects(nearby)
+        });
         self.page_view = Some(PageView {
             index: self.page,
             bounds: strip.page(self.page as usize),
@@ -2097,10 +2562,18 @@ impl Reader {
     // the visible set and thumbnail cache. A zoomed page can exceed the whole
     // budget by itself, so use actual dimensions instead of a page count.
     fn retain_nearby(&mut self, visible: std::ops::Range<usize>) {
+        self.retain_visible(visible, |_| true);
+    }
+
+    fn retain_visible(
+        &mut self,
+        visible: std::ops::Range<usize>,
+        intersects: impl Fn(usize) -> bool,
+    ) {
         let mut budget = 32 * 1024 * 1024usize;
         self.textures.retain(|key, texture| {
             let page = key.page as usize;
-            if key.width == THUMB_WIDTH || visible.contains(&page) {
+            if key.width == THUMB_WIDTH || (visible.contains(&page) && intersects(page)) {
                 return true;
             }
             let distance = visible
@@ -2117,29 +2590,52 @@ impl Reader {
         });
     }
 
-    fn canvas_blocked(&self, ctx: &Context) -> bool {
+    fn print_preview_open(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.printing.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn dialog_open(&self) -> bool {
         self.intent.is_some()
             || self.recovery.showing
             || self.library.showing
+            || self.print_preview_open()
+            || self.file_search.showing
+            || self.replacement.preview.is_some()
             || self.website.is_some()
             || self.tools.modal()
+            || self.marks.showing()
             || self.paper_dialog.is_some()
             || self.redaction_modal()
             || self.draft.is_some()
             || self.choice_draft.is_some()
             || self.designer.draft.is_some()
+            || self.designer.advanced.is_some()
             || self.bookmark_delete.is_some()
             || self.extract_range.is_some()
             || self.delete_prompt
+            || self.object_tool.picture.is_some()
             || self.object_tool.confirm_remove
-            || Popup::is_any_open(ctx)
+    }
+
+    fn canvas_blocked(&self, ctx: &Context) -> bool {
+        self.dialog_open() || Popup::is_any_open(ctx)
     }
 
     fn canvas_gesture(&self, ctx: &Context, viewport: Rect) -> (f32, Option<Pos2>) {
-        if self.canvas_blocked(ctx) {
+        if self.zoom_requested() || self.canvas_blocked(ctx) {
             return (1.0, None);
         }
         ctx.input(|input| {
+            if input.zoom_delta() == 1. {
+                return (1., None);
+            }
             let anchor = input
                 .multi_touch()
                 .map(|touch| touch.start_pos)
@@ -2153,7 +2649,10 @@ impl Reader {
         let texture = self.textures.get(&key).or_else(|| {
             self.textures
                 .iter()
-                .filter(|(item, _)| item.page == key.page)
+                .filter(|(item, _)| {
+                    item.page == key.page
+                        && self.reading.paper_for(**item) == self.reading.paper_for(key)
+                })
                 .max_by_key(|(item, _)| item.width)
                 .map(|(_, texture)| texture)
         });
@@ -2161,7 +2660,8 @@ impl Reader {
             paint_page(ui.painter(), rect, texture, colors.border);
             self.paint_redactions(ui.painter(), key.page, rect);
         } else {
-            ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+            ui.painter()
+                .rect_filled(rect, 0.0, self.reading.paper_for(key).paper());
             ui.put(
                 Rect::from_center_size(rect.center(), vec2(28.0, 28.0)),
                 Spinner::new(),
@@ -2228,10 +2728,17 @@ impl Reader {
                         .is_ok()
                 })
             })
-            .map_or_else(Vec::new, |text| text.matches(&self.query));
+            .map_or_else(Vec::new, |text| {
+                text.find(&self.search_options.term(&self.query))
+            });
     }
 
     fn set_tool(&mut self, tool: PageTool) {
+        if tool != PageTool::Mark {
+            self.marks.drop_pending();
+        }
+        self.picture = None;
+        self.snapshot_start = None;
         self.selecting = None;
         self.tool = tool;
         if tool != PageTool::Field {
@@ -2241,6 +2748,7 @@ impl Reader {
         if tool != PageTool::Select {
             self.selection = None;
         }
+        self.box_anchor = None;
         self.drag_box = None;
         self.ink_points.clear();
         self.selected_annotation = None;
@@ -2289,6 +2797,9 @@ impl Reader {
                 ui.strong("文字註解");
                 ui.label(note);
             });
+        }
+        if !self.busy && self.tool == PageTool::Mark {
+            self.mark_overlay(ui, page, rect, point);
         }
         let cursor = if self.busy {
             PageCursor::Arrow
@@ -2360,6 +2871,11 @@ impl Reader {
                 }
             } else if layer.nearest(position, rect.size(), 5.0).is_some() {
                 PageCursor::Text
+            } else if !dragging && self.access().copy && layer.picture_at(position).is_some() {
+                response
+                    .clone()
+                    .on_hover_text_at_pointer("點選圖片後按 Ctrl+C 複製 · 右鍵可框選快照");
+                PageCursor::Hand
             } else {
                 PageCursor::Arrow
             }
@@ -2372,22 +2888,102 @@ impl Reader {
         ctx.set_cursor_icon(CursorIcon::None);
     }
 
+    fn cancel_box_drag(&mut self) -> bool {
+        if self.box_anchor.take().is_none() {
+            return false;
+        }
+        self.drag_box = None;
+        true
+    }
+
+    fn box_drag(&mut self, ui: &Ui, rect: Rect, response: &Response) -> Option<Rect> {
+        // egui clears press_origin before delivering the release frame. Keep
+        // the original corner in page coordinates, including for reverse drags.
+        if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+            self.box_anchor = ui
+                .input(|i| i.pointer.press_origin())
+                .map(|p| normalized_position(rect, rect.clamp(p)));
+        }
+        let start = self.box_anchor?;
+        let pointer = ui.input(|i| {
+            if !i.focused
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+            {
+                return None;
+            }
+            // Use the release itself. A later move or touch lift in the same
+            // frame must neither extend the box nor cancel the completed drag.
+            for event in &i.events {
+                match event {
+                    Event::PointerGone => return None,
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => return Some((*pos, true)),
+                    _ => {}
+                }
+            }
+            i.pointer
+                .primary_down()
+                .then_some((i.pointer.latest_pos()?, false))
+        });
+        let Some((point, released)) = pointer else {
+            self.cancel_box_drag();
+            return None;
+        };
+        let end = normalized_position(rect, rect.clamp(point));
+        let area = Rect::from_two_pos(start, end);
+        if released {
+            self.cancel_box_drag();
+            ((area.size() * rect.size()).min_elem() >= 12.).then_some(area)
+        } else {
+            self.drag_box = Some(area);
+            None
+        }
+    }
+
     fn interact_page(&mut self, ui: &Ui, rect: Rect, response: &Response) {
         if self.busy || self.draft.is_some() || self.extract_range.is_some() {
+            return;
+        }
+        // Keyboard activation belongs to the focused page or link. It must
+        // never author an annotation or follow a link under the idle mouse.
+        if response.clicked() && !response.clicked_by(PointerButton::Primary) {
             return;
         }
         let point = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
             .map(|point| normalized_position(rect, point));
+        if self.tool == PageTool::Snapshot {
+            self.snapshot_input(ui, rect, response);
+            return;
+        }
+        if self.tool == PageTool::Mark {
+            if !self.canvas_blocked(ui.ctx())
+                && response.clicked_by(PointerButton::Primary)
+                && let Some(center) = point
+            {
+                self.place_mark(center);
+            }
+            return;
+        }
+        if response.clicked() || response.drag_started_by(PointerButton::Primary) {
+            self.picture = None;
+        }
         if self.tool == PageTool::Field {
             if self.designer.draft.is_none() {
                 self.design_input(ui, rect, response);
             }
             return;
         }
+        let double_click = self.page_double_click(rect, response);
         if self.tool == PageTool::Object {
-            self.interact_object(ui, rect, response);
+            self.interact_object(ui, rect, response, double_click);
             return;
         }
         if self.tool == PageTool::Ink {
@@ -2420,19 +3016,7 @@ impl Reader {
             self.tool,
             PageTool::Crop | PageTool::Shape(_) | PageTool::Redact
         ) {
-            if (response.dragged_by(PointerButton::Primary)
-                || response.drag_stopped_by(PointerButton::Primary))
-                && let Some(start) = ui.input(|input| input.pointer.press_origin())
-                && let Some(end) = point
-            {
-                let page = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-                self.drag_box =
-                    Some(Rect::from_two_pos(normalized_position(rect, start), end).intersect(page));
-            }
-            if response.drag_stopped_by(PointerButton::Primary)
-                && let Some(area) = self.drag_box.take()
-                && (area.size() * rect.size()).min_elem() >= 12.0
-            {
+            if let Some(area) = self.box_drag(ui, rect, response) {
                 if self.tool == PageTool::Redact {
                     self.mark_area(area);
                     return;
@@ -2496,7 +3080,7 @@ impl Reader {
 
         if self.tool == PageTool::Select
             && self.editing
-            && self.interact_annotation(ui, rect, response)
+            && self.interact_annotation(ui, rect, response, double_click)
         {
             return;
         }
@@ -2514,7 +3098,7 @@ impl Reader {
             return;
         }
         if response.clicked()
-            && !response.double_clicked()
+            && !double_click
             && self.selecting.is_none()
             && let Some(point) = point
             && let Some(link) = self.link_at(point)
@@ -2522,9 +3106,7 @@ impl Reader {
             self.pending_link = Some(link.target.clone());
             return;
         }
-        if response.double_clicked()
-            && let Some(point) = point
-        {
+        if double_click && let Some(point) = point {
             if self.editing && (self.edit_comment(point) || self.edit_run(point)) {
                 self.selection = None;
             } else {
@@ -2536,9 +3118,28 @@ impl Reader {
             }
         } else if response.clicked() {
             self.selection = None;
+            if self.access().copy
+                && let Some(point) = point
+                && let Some(layer) = self.active_text()
+                && layer.nearest(point, rect.size(), 5.).is_none()
+                && !layer
+                    .fields
+                    .iter()
+                    .any(|field| field.bounds.contains(point))
+                && layer.annotation_at(point).is_none()
+            {
+                self.picture = layer.picture_at(point);
+                if self.picture.is_some() {
+                    self.status.clear();
+                    self.error = None;
+                }
+            }
         }
 
         if response.secondary_clicked() {
+            self.picture = point
+                .filter(|_| self.access().copy)
+                .and_then(|point| self.active_text()?.picture_at(point));
             self.menu_annotation = self
                 .editing
                 .then(|| {
@@ -2563,6 +3164,7 @@ impl Reader {
             if self.selection.is_some() && self.access().edit {
                 self.markup_menu(ui);
             }
+            self.image_menu(ui);
             if let Some((index, movable)) = self.menu_annotation {
                 ui.separator();
                 if movable && ui.button("移動標記").clicked() {
@@ -2613,7 +3215,13 @@ impl Reader {
         Some((ink, AnnotationHandle::Ink))
     }
 
-    fn interact_annotation(&mut self, ui: &Ui, page: Rect, response: &Response) -> bool {
+    fn interact_annotation(
+        &mut self,
+        ui: &Ui,
+        page: Rect,
+        response: &Response,
+        double_click: bool,
+    ) -> bool {
         if response.drag_started_by(PointerButton::Primary)
             && let Some(press) = ui.input(|input| input.pointer.press_origin())
             && let Some((mark, handle)) = self.annotation_handle_at(page, press)
@@ -2665,7 +3273,7 @@ impl Reader {
             && let Some(pointer) = response.interact_pointer_pos()
         {
             let point = normalized_position(page, pointer);
-            if response.double_clicked() && self.edit_comment(point) {
+            if double_click && self.edit_comment(point) {
                 self.selection = None;
                 return true;
             }
@@ -2751,11 +3359,11 @@ impl Reader {
         if let Some(index) = activate {
             self.focus_page(page);
             self.selection = None;
-            self.activate_form_field(index);
+            self.activate_form_field(ui.ctx(), index);
         }
     }
 
-    fn activate_form_field(&mut self, index: usize) {
+    fn activate_form_field(&mut self, ctx: &Context, index: usize) {
         let Some(field) = self
             .active_text()
             .and_then(|layer| layer.fields.iter().find(|field| field.index == index))
@@ -2764,6 +3372,9 @@ impl Reader {
         };
         match &field.value {
             FormValue::Text { value, multiline } => {
+                // Reset only when opening a field. Refocusing after an invalid
+                // entry or a contact insertion keeps this draft's undo history.
+                TextEdit::store_state(ctx, form_text_id(), Default::default());
                 self.draft = Some(TextDraft {
                     target: TextTarget::Form {
                         widget: field.index,
@@ -2849,6 +3460,9 @@ impl Reader {
     }
 
     fn draw_selection(&self, painter: &Painter, index: i32, page: Rect, colors: Palette) {
+        if self.panel == Panel::Comments {
+            self.comments.paint(painter, index, page, colors);
+        }
         let active = index == self.page;
         if !active && !self.selection.is_some_and(|s| s.pages().contains(&index)) {
             return;
@@ -2858,6 +3472,14 @@ impl Reader {
         }
         if self.tool == PageTool::Object {
             self.draw_objects(painter, page, colors);
+        }
+        if active
+            && self.tool == PageTool::Select
+            && let Some(picture) = self.picture
+        {
+            let box_rect = annotation_pixels(page, picture.bounds);
+            painter.rect_stroke(box_rect, 1., (4., Color32::WHITE), StrokeKind::Inside);
+            painter.rect_stroke(box_rect, 1., (2., colors.accent), StrokeKind::Inside);
         }
         if let Some(layer) = self.page_text.get(&index).and_then(Option::as_ref) {
             let paint = |range, tint| {
@@ -2923,7 +3545,7 @@ impl Reader {
                         }
                     }
                 } else {
-                    paint(selection, Color32::from_rgba_unmultiplied(37, 100, 240, 95));
+                    paint(selection, self.reading.selection());
                 }
             }
         }
@@ -3099,19 +3721,32 @@ impl Reader {
             && !self.pending.contains(&key)
             && !self.failed.contains(&key)
             && self.pending.len() < 3
-            && self.send(Request::Draw(key))
+            && self.send(self.reading.request(key))
         {
             self.pending.insert(key);
         }
     }
 
     fn dialogs(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        if self.printing.is_some() && self.tools.job.is_none() {
+            self.print_dialog(ctx);
+            return;
+        }
+        if self.marks.showing() {
+            self.mark_dialog(ctx);
+            return;
+        }
         if self.recovery.showing && !self.tools.modal() {
             self.recovery_dialog(ctx);
             return;
         }
         if self.library.showing {
             self.library_dialog(ctx);
+            return;
+        }
+        if self.file_search.showing {
+            self.file_search_dialog(ctx);
             return;
         }
         if self.website.is_some() {
@@ -3126,8 +3761,16 @@ impl Reader {
             self.paper_dialog(ctx);
             return;
         }
+        if self.designer.advanced.is_some() {
+            self.form_rules_dialog(ctx);
+            return;
+        }
         if self.designer.draft.is_some() {
             self.design_dialog(ctx);
+            return;
+        }
+        if self.object_tool.picture.is_some() {
+            self.picture_dialog(ctx);
             return;
         }
         self.remove_dialog(ctx);
@@ -3180,6 +3823,7 @@ impl Reader {
             let mut multiline = matches!(
                 draft.target,
                 TextTarget::NewComment(_)
+                    | TextTarget::Reply { .. }
                     | TextTarget::ExistingComment(_)
                     | TextTarget::Form {
                         multiline: true,
@@ -3196,15 +3840,37 @@ impl Reader {
                     TextTarget::Insert(_) => "新增文字",
                     TextTarget::Replace { .. } => "編輯原文",
                     TextTarget::NewComment(_) => "新增註解",
+                    TextTarget::Reply { .. } => "回覆批註",
                     TextTarget::ExistingComment(_) => "編輯註解",
                     TextTarget::Bookmark { rename: None } => "新增本頁書籤",
                     TextTarget::Bookmark { rename: Some(_) } => "重新命名書籤",
                     TextTarget::Form { .. } => "填寫表單",
                 });
+                if let TextTarget::Reply { page, .. } = &draft.target {
+                    ui.set_width(330.);
+                    ui.horizontal(|ui| {
+                        let label = ui.label("署名");
+                        ui.add_enabled(
+                            !self.busy,
+                            TextEdit::singleline(&mut self.comments.author)
+                                .char_limit(100)
+                                .hint_text("可留空，將連同回覆寫入 PDF")
+                                .desired_width(268.),
+                        )
+                        .labelled_by(label.id);
+                    });
+                    ui.label(
+                        RichText::new(format!("第 {} 頁 · Enter 換行，Ctrl+Enter 套用", page + 1))
+                            .color(colors.muted),
+                    );
+                }
                 if let TextTarget::Form { name, .. } = &draft.target
                     && !name.is_empty()
                 {
                     ui.label(name);
+                }
+                if allow_empty && self.info.as_ref().is_some_and(|info| info.access.fill) {
+                    ui.add_enabled_ui(!self.busy, |ui| self.marks.contact_button(ui));
                 }
                 if allow_empty && multiline {
                     ui.label(RichText::new("Enter 換行，Ctrl+Enter 套用").color(colors.muted));
@@ -3247,6 +3913,9 @@ impl Reader {
                 } = &mut draft.target
                 {
                     width = (ctx.content_rect().width() - 60.).clamp(305., 420.);
+                    if settings.enabled && ctx.content_rect().height() < 570. {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                    }
                     ui.set_width(width);
                     changed = ui
                         .add_enabled_ui(!self.busy, |ui| {
@@ -3259,28 +3928,42 @@ impl Reader {
                 let submit_shortcut = !self.busy
                     && !Popup::is_any_open(ctx)
                     && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+                let compact_reflow = reflow && ctx.content_rect().height() < 570.;
+                let edit = if multiline {
+                    TextEdit::multiline(&mut draft.value).desired_rows(if compact_reflow {
+                        3
+                    } else {
+                        4
+                    })
+                } else {
+                    TextEdit::singleline(&mut draft.value)
+                }
+                .desired_width(width)
+                .hint_text("輸入文字");
+                let edit = if matches!(draft.target, TextTarget::Form { .. }) {
+                    edit.id(form_text_id())
+                } else {
+                    edit
+                };
                 let entry = if multiline {
                     ScrollArea::vertical()
                         .id_salt("draft_text_scroll")
-                        .max_height(if reflow { 106.0 } else { 132.0 })
-                        .show(ui, |ui| {
-                            ui.add_enabled(
-                                !self.busy,
-                                TextEdit::multiline(&mut draft.value)
-                                    .desired_rows(4)
-                                    .desired_width(width)
-                                    .hint_text("輸入文字"),
-                            )
+                        .min_scrolled_height(if compact_reflow { 54. } else { 64. })
+                        .max_height(if compact_reflow {
+                            66.
+                        } else if reflow {
+                            106.
+                        } else {
+                            132.
                         })
+                        .show(ui, |ui| ui.add_enabled(!self.busy, edit))
                         .inner
                 } else {
-                    ui.add_enabled(
-                        !self.busy,
-                        TextEdit::singleline(&mut draft.value)
-                            .desired_width(width)
-                            .hint_text("輸入文字"),
-                    )
+                    ui.add_enabled(!self.busy, edit)
                 };
+                if entry.changed() && allow_empty {
+                    self.error = None;
+                }
                 if draft.focus {
                     entry.request_focus();
                     draft.focus = false;
@@ -3315,25 +3998,34 @@ impl Reader {
                         );
                     });
                 } else if let TextTarget::Replace { paragraph, .. } = &mut draft.target {
-                    changed |=
-                        check_option(ui, !self.busy, &mut self.local_font, "改用本機字型", colors)
-                            .changed();
+                    let font_options = |ui: &mut Ui| {
+                        changed |= check_option(
+                            ui,
+                            !self.busy,
+                            &mut self.local_font,
+                            "改用本機字型",
+                            colors,
+                        )
+                        .changed();
+                        let hint = match (self.local_font, compact_reflow, reflow) {
+                            (true, _, _) => "本機字型可能改變字寬和外觀。",
+                            (_, true, _) => "Enter 換行，Ctrl+Enter 套用。",
+                            (_, _, true) => "按欄寬自動換行，Enter 手動換行，Ctrl+Enter 套用。",
+                            _ => "保留原字型。缺字時可改用本機字型。",
+                        };
+                        ui.label(RichText::new(hint).color(colors.muted));
+                    };
+                    if compact_reflow {
+                        ui.horizontal(font_options);
+                    } else {
+                        ui.vertical(font_options);
+                    }
                     if changed || entry.changed() {
                         self.error = None;
                         if let Some(settings) = paragraph.as_deref_mut() {
                             settings.preview = None;
                         }
                     }
-                    ui.label(
-                        RichText::new(if self.local_font {
-                            "本機字型可能改變字寬和外觀。"
-                        } else if reflow {
-                            "按欄寬自動換行，Enter 手動換行，Ctrl+Enter 套用。"
-                        } else {
-                            "保留原字型。缺字時可改用本機字型。"
-                        })
-                        .color(colors.muted),
-                    );
                     if let Some(settings) = paragraph
                         && settings.enabled
                     {
@@ -3363,8 +4055,11 @@ impl Reader {
                         ui.spinner();
                     }
                 });
-                apply |= submit_shortcut && (allow_empty || !draft.value.trim().is_empty());
+                apply |= submit_shortcut
+                    && !self.marks.showing()
+                    && (allow_empty || !draft.value.trim().is_empty());
                 apply |= !self.busy
+                    && !self.marks.showing()
                     && !multiline
                     && (allow_empty || !draft.value.trim().is_empty())
                     && entry.lost_focus()
@@ -3404,6 +4099,14 @@ impl Reader {
                         position: *position,
                         text,
                     },
+                    TextTarget::Reply {
+                        revision, parent, ..
+                    } => Edit::Reply(pdf::comments::Reply {
+                        revision: *revision,
+                        parent: *parent,
+                        body: text,
+                        author: self.comments.author.clone(),
+                    }),
                     TextTarget::ExistingComment(index) => Edit::ChangeComment {
                         index: *index,
                         text,
@@ -3428,11 +4131,16 @@ impl Reader {
                         },
                     },
                 };
+                let page = if let TextTarget::Reply { page, .. } = draft.target {
+                    page
+                } else {
+                    self.page
+                };
                 let request = match edit {
                     Edit::Paragraph(change) if preview => {
                         Request::PreviewParagraph(self.page, change)
                     }
-                    edit => Request::Edit(self.page, edit),
+                    edit => Request::Edit(page, edit),
                 };
                 self.request(request);
             }
@@ -3551,7 +4259,7 @@ fn page_origin(viewport_width: f32, page_width: f32) -> Vec2 {
 }
 
 fn render_width(width: f32, pixels_per_point: f32) -> i32 {
-    ((width * pixels_per_point / 128.0).ceil() as i32 * 128).clamp(256, 4096)
+    ((width * pixels_per_point / 128.0).ceil().clamp(2., 32.) as i32) * 128
 }
 
 fn zoom_scroll_offset(
@@ -3569,6 +4277,9 @@ impl eframe::App for Reader {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.save_positions();
         self.save_colors(storage);
+        if self.capture.is_none() {
+            self.reading.save(storage);
+        }
         if self.theme_changed && self.capture.is_none() {
             storage.set_string(
                 appearance::STORAGE_KEY,
@@ -3588,18 +4299,38 @@ impl eframe::App for Reader {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
+        #[cfg(windows)]
+        if self.restricted_screen(ctx) {
+            return;
+        }
+        if self
+            .fullscreen
+            .as_ref()
+            .is_some_and(|f| f.tab != self.active_tab)
+            || self.info.is_none()
+        {
+            self.exit_fullscreen(ctx);
+        }
+        let print_open = self.print_preview_open();
         if !self.busy
+            && !print_open
             && !self.recovery.showing
             && !self.library.showing
+            && !self.file_search.showing
             && self.website.is_none()
             && !self.tools.modal()
+            && !self.marks.showing()
+            && self.draft.is_none()
+            && self.designer.advanced.is_none()
             && self.paper_dialog.is_none()
             && self.redactions.is_none()
+            && self.organizer.is_none()
             && self.intent.is_none()
             && self.replacement.preview.is_none()
+            && self.object_tool.picture.is_none()
             && let Some(path) = self.pending_open.pop_front()
         {
-            self.request(Request::Open(path));
+            self.open_document_path(path);
         }
         if ctx.input(|input| input.viewport().close_requested())
             && !self.allow_close
@@ -3614,9 +4345,25 @@ impl eframe::App for Reader {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if !self.busy && self.intent.is_none() {
                 self.recovery.dismiss();
+                self.tools.optimize = None;
                 self.library.showing = false;
+                self.file_search.clear();
+                #[cfg(windows)]
+                {
+                    self.printing = None;
+                }
                 self.website = None;
                 self.paper_dialog = None;
+                self.object_tool.picture = None;
+                self.tools.office_export = None;
+                self.tools.office_import = None;
+                self.tools.compare = None;
+                self.designer.advanced = None;
+                self.marks.dismiss();
+                self.tools.privacy = None;
+                if self.tool == PageTool::Mark {
+                    self.set_tool(PageTool::Select);
+                }
                 if self.redactions.is_some() {
                     self.ask_discard(ctx, true);
                 } else {
@@ -3624,28 +4371,13 @@ impl eframe::App for Reader {
                 }
             }
         }
-        if self.intent.is_none()
-            && !self.recovery.showing
-            && !self.library.showing
-            && self.website.is_none()
-            && !self.tools.modal()
-            && self.paper_dialog.is_none()
-            && !self.redaction_modal()
-            && self.draft.is_none()
-            && self.choice_draft.is_none()
-            && self.designer.draft.is_none()
-            && self.replacement.preview.is_none()
-            && self.bookmark_delete.is_none()
-            && self.extract_range.is_none()
-            && !self.delete_prompt
-            && !self.object_tool.confirm_remove
-        {
+        if self.organizer.is_none() && !self.dialog_open() {
             if self.redactions.is_some() {
                 self.redaction_keys(ctx);
             } else {
                 self.shortcuts(ctx);
             }
-            if !self.busy && self.redactions.is_none() {
+            if !self.busy && self.redactions.is_none() && self.organizer.is_none() {
                 self.pending_open.extend(ctx.input(|input| {
                     input
                         .raw
@@ -3659,13 +4391,33 @@ impl eframe::App for Reader {
                 }
             }
         }
-        self.toolbar(ctx);
-        self.footer(ctx);
-        self.editor(ctx);
-        let thumbnail = self.sidebar(ctx);
+        if self.organizer.is_some() {
+            self.organizer_ui(ctx);
+            self.dialogs(ctx);
+            self.update_positions(ctx);
+            self.capture(ctx);
+            return;
+        }
+        if self.fullscreen.is_none() {
+            self.toolbar(ctx);
+            self.form_alert_bar(ctx);
+        }
+        #[cfg(windows)]
+        {
+            self.speech_tick(ctx);
+            self.speech_bar(ctx);
+        }
+        let thumbnail = if self.fullscreen.is_none() {
+            self.footer(ctx);
+            self.editor(ctx);
+            self.sidebar(ctx)
+        } else {
+            None
+        };
         // One PDF worker serves both views. Prioritize the visible document
         // and its text layer before allowing the next thumbnail to queue.
         self.canvas(ctx);
+        self.reader_controls(ctx);
         self.refresh_search();
         if let Some(key) = thumbnail {
             self.queue_render(key);
@@ -3834,12 +4586,14 @@ fn paint_cursor(painter: &Painter, point: Pos2, cursor: PageCursor) {
 
 #[cfg(test)]
 mod interaction_tests {
+    mod spreads;
+
     use super::*;
     use crate::page_text::Glyph;
 
     const TEST_VIEW: Vec2 = Vec2::new(1024.0, 768.0);
 
-    fn reader() -> (Reader, Receiver<Request>) {
+    pub(super) fn reader() -> (Reader, Receiver<Request>) {
         let (tx, requests) = std::sync::mpsc::channel();
         let (_events, rx) = std::sync::mpsc::channel();
         let mut reader = Reader::with_worker(Launch::default(), ThemePreference::Light, tx, rx);
@@ -3851,6 +4605,9 @@ mod interaction_tests {
             dirty: false,
             can_undo: false,
             can_redo: false,
+            can_undo_move: false,
+            can_redo_move: false,
+            form_alert: None,
             access: Default::default(),
             outline: Vec::new(),
         });
@@ -3867,7 +4624,7 @@ mod interaction_tests {
         let bounds = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         let mut layer = PageText {
             links: Vec::new(),
-            has_image: true,
+            pictures: vec![Picture { index: 0, bounds }],
             tilted: Vec::new(),
             size: vec2(600.0, 800.0),
             glyphs: vec![],
@@ -3960,6 +4717,82 @@ mod interaction_tests {
         assert_eq!(options.within, Some(1));
         assert_eq!(options.pages, vec![(0, 2)]);
         assert!(reader.busy && !reader.find.review);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn search_filters_refresh_marks_and_invalidate_pending_replacement() {
+        let (mut reader, requests) = reader();
+        reader.query = "Cat".into();
+        reader.open_replace();
+        reader.page_text.insert(
+            0,
+            Some(PageText {
+                links: Vec::new(),
+                pictures: vec![],
+                tilted: Vec::new(),
+                size: TEST_VIEW,
+                glyphs: "Cat Cats cat Cat"
+                    .chars()
+                    .map(|text| Glyph { text, bounds: None })
+                    .collect(),
+                runs: Vec::new(),
+                objects: Vec::new(),
+                annotations: Vec::new(),
+                fields: Vec::new(),
+            }),
+        );
+        let batch = |count| {
+            vec![Match {
+                page: 0,
+                count,
+                excerpt: "Cat Cats cat Cat".into(),
+            }]
+        };
+        let next_query = || {
+            let Request::Search(mut query) = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            query.next = None;
+            query
+        };
+        reader.start_review();
+        let stale = next_query();
+        let exact = SearchOptions {
+            match_case: true,
+            whole_word: true,
+        };
+        reader.set_search_options(exact);
+        assert!(stale.job.cancelled() && !reader.find.review);
+        reader.receive_matches(stale, batch(4));
+        reader.receive_matches(pdf::Query::new("Cat"), batch(4));
+        assert!(reader.search_marks.is_empty() && reader.results.is_none());
+        let fresh = next_query();
+        assert_eq!(fresh.options, exact);
+        reader.step_match(true);
+        reader.receive_matches(fresh, batch(2));
+        assert_eq!(reader.match_count, 2);
+        assert_eq!(reader.search_marks.len(), 2);
+        assert_eq!(reader.search_marks[1].range(), 13..=15);
+        assert_eq!(reader.current_hit(), Some(1));
+        reader.step_match(false);
+        assert_eq!(reader.current_hit(), Some(0));
+        reader.step_match(true);
+        reader.start_review();
+        let Request::ReviewReplacements(options, _) = requests.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(options.filters, exact);
+        assert_eq!(options.within, Some(1));
+        assert_eq!(options.pages, vec![(0, 2)]);
+        assert!(reader.find.pending_preview);
+        reader.set_search_options(Default::default());
+        assert!(!reader.find.pending_preview);
+        assert!(reader.search_marks.is_empty() && reader.results.is_none());
+        reader.busy = false;
+        reader.refresh_search();
+        reader.receive_matches(next_query(), batch(4));
+        assert_eq!(reader.search_marks.len(), 4);
         assert!(requests.try_recv().is_err());
     }
 
@@ -4174,6 +5007,272 @@ mod interaction_tests {
     }
 
     #[test]
+    fn image_copy_selects_the_top_picture_and_checks_permissions() {
+        let ctx = Context::default();
+        let (mut reader, requests) = reader();
+        let full = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        let photo = Picture {
+            index: 3,
+            bounds: full.shrink(0.25),
+        };
+        reader.page_text.insert(
+            0,
+            Some(PageText {
+                pictures: vec![
+                    Picture {
+                        index: 0,
+                        bounds: full,
+                    },
+                    photo,
+                ],
+                size: vec2(600., 800.),
+                links: vec![],
+                fields: vec![],
+                glyphs: vec![],
+                tilted: vec![],
+                runs: vec![],
+                objects: vec![],
+                annotations: vec![],
+            }),
+        );
+        reader.info.as_mut().unwrap().access.restrict_to_view();
+        frame(&mut reader, &ctx, vec![]);
+        let at = reader.page_view.unwrap().bounds.center();
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(at), pointer(at, true)],
+        );
+        frame(&mut reader, &ctx, vec![pointer(at, false)]);
+        assert_eq!(reader.selected_picture(), Some(photo));
+        reader.info.as_mut().unwrap().access.copy = false;
+        frame(&mut reader, &ctx, vec![egui::Event::Copy]);
+        assert!(!reader.busy && reader.error.is_some());
+        assert!(
+            !requests
+                .try_iter()
+                .any(|r| matches!(r, Request::CopyImage(..)))
+        );
+        reader.info.as_mut().unwrap().access.copy = true;
+        frame(&mut reader, &ctx, vec![egui::Event::Copy]);
+        assert!(
+            requests
+                .try_iter()
+                .any(|r| matches!(r,Request::CopyImage(0,ImageSource::Picture(p),_) if p==photo))
+        );
+        assert!(reader.busy);
+    }
+
+    #[test]
+    fn image_copy_snapshot_keeps_display_coordinates_and_allows_cancel() {
+        for continuous in [false, true] {
+            let ctx = Context::default();
+            let (mut reader, requests) = reader();
+            reader.continuous = continuous;
+            reader.page_text.insert(0, None);
+            reader.zoom_to(1.25);
+            frame(&mut reader, &ctx, vec![]);
+            let page = reader
+                .page_view
+                .unwrap()
+                .bounds
+                .translate(-reader.scroll_offset);
+            let at = |p: Pos2| page.min + p.to_vec2() * page.size();
+            let area = Rect::from_min_max(pos2(0.14, 0.12), pos2(0.45, 0.4));
+            let start = at(area.max);
+            let end = at(area.min);
+            for cancel in [true, false] {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, TEST_VIEW)),
+                        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+                        events: vec![egui::Event::Copy],
+                        ..Default::default()
+                    },
+                    |ctx| reader.shortcuts(ctx),
+                );
+                assert!(reader.tool == PageTool::Snapshot);
+                frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(start)]);
+                frame(&mut reader, &ctx, vec![pointer(start, true)]);
+                frame(&mut reader, &ctx, vec![egui::Event::PointerMoved(end)]);
+                assert!(reader.drag_box.is_some());
+                if cancel {
+                    frame(
+                        &mut reader,
+                        &ctx,
+                        vec![command(Key::Escape, Modifiers::NONE)],
+                    );
+                }
+                frame(&mut reader, &ctx, vec![pointer(end, false)]);
+                assert!(reader.drag_box.is_none() && reader.tool == PageTool::Select);
+                let sent = requests
+                    .try_iter()
+                    .filter_map(|r| match r {
+                        Request::CopyImage(0, ImageSource::Snapshot(bounds), _) => Some(bounds),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if cancel {
+                    assert!(sent.is_empty());
+                } else {
+                    assert_eq!(sent.len(), 1);
+                    assert!(
+                        sent[0].min.distance(area.min) < 0.002
+                            && sent[0].max.distance(area.max) < 0.002
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_copy_delivers_exactly_one_clipboard_command_unless_cancelled() {
+        let ctx = Context::default();
+        let (mut reader, _requests) = reader();
+        let (events, worker) = std::sync::mpsc::channel();
+        reader.rx = worker;
+        let source = ImageSource::Snapshot(Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)));
+        for cancel in [true, false] {
+            reader.request_image(source);
+            if cancel {
+                reader.tools.job.as_ref().unwrap().0.cancel();
+            }
+            events
+                .send(PdfEvent::CopiedImage(
+                    source,
+                    ColorImage::filled([13, 19], Color32::BLUE),
+                ))
+                .unwrap();
+            let frame = ctx.run(Default::default(), |ctx| reader.process_events(ctx));
+            let count=frame.platform_output.commands.iter().filter(|command|matches!(command,OutputCommand::CopyImage(output) if output.size==[13,19])).count();
+            assert_eq!(count, usize::from(!cancel));
+            assert!(!reader.busy && reader.tools.job.is_none());
+        }
+    }
+
+    #[test]
+    fn object_navigation_wraps_reveals_and_never_edits() {
+        use crate::page_objects::{Item, Kind};
+        let (mut reader, requests) = reader();
+        let ctx = Context::default();
+        let first = Item {
+            index: 1,
+            kind: Kind::Image,
+            bounds: Rect::from_min_max(pos2(0.03, 0.05), pos2(0.2, 0.1)),
+        };
+        let last = Item {
+            index: 9,
+            kind: Kind::Text,
+            bounds: Rect::from_min_max(pos2(0.87, 0.82), pos2(0.96, 0.95)),
+        };
+        reader.page_text.insert(
+            0,
+            Some(PageText {
+                links: vec![],
+                pictures: vec![],
+                tilted: vec![],
+                size: vec2(600., 800.),
+                glyphs: vec![],
+                runs: vec![crate::page_text::TextRun {
+                    layout: None,
+                    object: last.index,
+                    text: "Target text".into(),
+                    bounds: last.bounds,
+                }],
+                fields: vec![],
+                annotations: vec![],
+                objects: vec![first, last],
+            }),
+        );
+        let f2 = |reader: &mut Reader, mods| {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![command(Key::F2, mods)],
+                    ..Default::default()
+                },
+                |ctx| reader.shortcuts(ctx),
+            );
+        };
+        for tool in [PageTool::Select, PageTool::Object] {
+            reader.set_tool(tool);
+            if tool == PageTool::Object {
+                reader.editing = true;
+            }
+            f2(&mut reader, Modifiers::COMMAND);
+            f2(&mut reader, Modifiers::ALT);
+            assert!(reader.selected_object().is_none());
+            f2(&mut reader, Modifiers::SHIFT);
+            if tool == PageTool::Select {
+                assert!(reader.selected_object().is_none());
+                continue;
+            }
+            assert_eq!(reader.selected_object(), Some(last));
+            let view = vec2(310., 260.);
+            let page = Rect::from_min_size(pos2(40., 23.), vec2(700., 985.));
+            let offset = reader.reveal_hit(page, view).unwrap();
+            assert!(
+                Rect::from_min_size(offset.to_pos2(), view)
+                    .contains_rect(annotation_pixels(page, last.bounds))
+            );
+            assert!(reader.reveal_hit(page, view).is_none());
+            reader.scroll_offset = offset;
+            for (mods, expected) in [
+                (Modifiers::NONE, first),
+                (Modifiers::NONE, last),
+                (Modifiers::SHIFT, first),
+            ] {
+                f2(&mut reader, mods);
+                assert_eq!(reader.selected_object(), Some(expected));
+                reader.scroll_offset = reader.reveal_hit(page, view).unwrap();
+                assert!(
+                    Rect::from_min_size(reader.scroll_offset.to_pos2(), view)
+                        .contains_rect(annotation_pixels(page, expected.bounds))
+                );
+            }
+            reader.busy = true;
+            f2(&mut reader, Modifiers::NONE);
+            assert_eq!(reader.selected_object(), Some(first));
+            reader.busy = false;
+            frame(&mut reader, &ctx, vec![command(Key::F2, Modifiers::NONE)]);
+            assert_eq!(reader.selected_object(), Some(last));
+            frame(
+                &mut reader,
+                &ctx,
+                vec![command(Key::Enter, Modifiers::NONE)],
+            );
+            assert_eq!(reader.draft.take().unwrap().value, "Target text");
+            let draw = |reader: &mut Reader, events, focus: bool| {
+                let mut clicked = false;
+                let _ = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        reader.shortcuts(ctx);
+                        CentralPanel::default().show(ctx, |ui| {
+                            let btn = ui.button("Test control");
+                            if focus {
+                                btn.request_focus();
+                            }
+                            clicked |= btn.clicked();
+                        });
+                    },
+                );
+                clicked
+            };
+            draw(&mut reader, vec![], true);
+            assert!(draw(
+                &mut reader,
+                vec![command(Key::Enter, Modifiers::NONE)],
+                false
+            ));
+            assert!(reader.draft.is_none());
+        }
+        assert!(requests.try_iter().all(|r| !matches!(r, Request::Edit(..))));
+    }
+
+    #[test]
     fn moving_and_resizing_page_items_submit_one_change_on_release() {
         use crate::page_objects::{Change, Item, Kind};
         let (mut reader, requests) = reader();
@@ -4192,7 +5291,7 @@ mod interaction_tests {
             0,
             Some(PageText {
                 links: Vec::new(),
-                has_image: false,
+                pictures: vec![],
                 tilted: Vec::new(),
                 size,
                 glyphs: Vec::new(),
@@ -4304,7 +5403,7 @@ mod interaction_tests {
             0,
             Some(PageText {
                 links: Vec::new(),
-                has_image: false,
+                pictures: vec![],
                 tilted: Vec::new(),
                 size: pdf_size,
                 glyphs: Vec::new(),
@@ -4415,7 +5514,7 @@ mod interaction_tests {
             0,
             Some(PageText {
                 links: Vec::new(),
-                has_image: false,
+                pictures: vec![],
                 tilted: vec![],
                 size,
                 glyphs: vec![],
@@ -4525,7 +5624,7 @@ mod interaction_tests {
             0,
             Some(PageText {
                 links: Vec::new(),
-                has_image: false,
+                pictures: vec![],
                 tilted: Vec::new(),
                 size: vec2(600.0, 800.0),
                 glyphs: Vec::new(),
@@ -4607,6 +5706,66 @@ mod interaction_tests {
     }
 
     #[test]
+    fn invalid_form_entry_can_be_corrected_from_the_keyboard() {
+        let (mut reader, requests) = reader();
+        let (events, rx) = std::sync::mpsc::channel();
+        reader.rx = rx;
+        let ctx = Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        reader.draft = Some(TextDraft {
+            target: TextTarget::Form {
+                widget: 7,
+                name: "Price".into(),
+                multiline: false,
+            },
+            value: "1001".into(),
+            focus: true,
+        });
+        for _ in 0..3 {
+            frame(&mut reader, &ctx, vec![]);
+        }
+        frame(&mut reader, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(
+            requests
+                .try_iter()
+                .any(|r| matches!(r, Request::Edit(_, Edit::FillForm { widget: 7, .. })))
+        );
+        frame(&mut reader, &ctx, vec![]);
+        events
+            .send(PdfEvent::Failure("Price too high".into()))
+            .unwrap();
+        reader.process_events(&ctx);
+        for _ in 0..3 {
+            frame(&mut reader, &ctx, vec![]);
+        }
+        assert_eq!(reader.error.as_deref(), Some("Price too high"));
+        frame(
+            &mut reader,
+            &ctx,
+            vec![
+                key(Key::A, Modifiers::COMMAND),
+                egui::Event::Text("47.25".into()),
+            ],
+        );
+        assert_eq!(reader.draft.as_ref().unwrap().value, "47.25");
+        assert!(reader.error.is_none());
+        frame(&mut reader, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(
+            requests
+                .try_iter()
+                .any(|r| matches!(r, Request::Edit(_, Edit::FillForm {
+            widget: 7, value: FormValue::Text { value, .. },
+        }) if value == "47.25"))
+        );
+    }
+
+    #[test]
     fn form_tab_crosses_pages_and_restores_focus_for_shift_tab() {
         let (mut reader, requests) = reader();
         let (events, rx) = std::sync::mpsc::channel();
@@ -4615,7 +5774,7 @@ mod interaction_tests {
         reader.info.as_mut().unwrap().pages = 3;
         let layer = |index| PageText {
             links: Vec::new(),
-            has_image: false,
+            pictures: vec![],
             tilted: Vec::new(),
             size: vec2(600.0, 800.0),
             glyphs: Vec::new(),
@@ -4706,6 +5865,9 @@ mod interaction_tests {
             dirty,
             can_undo: dirty,
             can_redo: false,
+            can_undo_move: false,
+            can_redo_move: false,
+            form_alert: None,
             access: Default::default(),
             outline: Vec::new(),
         };
@@ -4748,7 +5910,11 @@ mod interaction_tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| reader.canvas(ctx));
-            assert!(reader.zoom > 1.0, "canvas ignored {event:?}");
+            assert_eq!(reader.fit, Fit::Percent);
+            assert!(
+                reader.page_view.unwrap().bounds.width() > 600. * (728. / 800.),
+                "canvas ignored {event:?}"
+            );
         }
         let (mut reader, _requests) = reader();
         let ctx = Context::default();
@@ -4784,7 +5950,7 @@ mod interaction_tests {
             0,
             Some(PageText {
                 links: Vec::new(),
-                has_image: false,
+                pictures: vec![],
                 tilted: Vec::new(),
                 size: pdf_size,
                 glyphs: chars
@@ -4904,6 +6070,228 @@ mod interaction_tests {
     }
 
     #[test]
+    fn percentage_commands_preserve_visible_edges_and_reading_line() {
+        for continuous in [false, true] {
+            let (mut reader, _requests) = reader();
+            reader.continuous = continuous;
+            reader.page_text.insert(0, None);
+            let ctx = Context::default();
+            let viewport = vec2(356., 307.);
+            let draw = |reader: &mut Reader, viewport, events| {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        reader.shortcuts(ctx);
+                        reader.canvas(ctx);
+                    },
+                );
+                reader
+                    .page_view
+                    .unwrap()
+                    .bounds
+                    .translate(-reader.scroll_offset)
+            };
+            draw(&mut reader, viewport, vec![]);
+            let page = draw(
+                &mut reader,
+                viewport,
+                vec![command(Key::Num1, Modifiers::COMMAND)],
+            );
+            assert!((page.width() - 800.).abs() < 0.05);
+            assert!(
+                page.top() > 18. && page.left() > 19.,
+                "continuous={continuous}, {page:?}"
+            );
+            reader.restored_scroll = Some(vec2(0., 300.));
+            let before = draw(&mut reader, viewport, vec![]);
+            reader.zoom_to(1.375);
+            let after = draw(
+                &mut reader,
+                viewport,
+                vec![egui::Event::PointerMoved(pos2(243., 220.))],
+            );
+            let reading_line = |page: Rect| (viewport.y * 0.25 - page.top()) / page.height();
+            assert!((reading_line(before) - reading_line(after)).abs() < 0.002);
+            assert!(after.left() > 19.);
+            let narrower = draw(&mut reader, viewport - vec2(90., 0.), vec![]);
+            assert!((narrower.width() - after.width()).abs() < 0.05);
+            assert!(
+                narrower.left() > 19.,
+                "side panel clipped text, {narrower:?}"
+            );
+            assert!((reading_line(narrower) - reading_line(after)).abs() < 0.002);
+        }
+    }
+
+    #[test]
+    fn percentage_gesture_follows_the_page_under_the_pointer() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        reader.info.as_mut().unwrap().pages = 8;
+        reader.page_sizes = [vec2(900., 400.), vec2(600., 800.)].repeat(4);
+        reader.zoom_to(0.1);
+        frame(&mut reader, &ctx, vec![]);
+        let point = |reader: &Reader| {
+            reader.strip.as_ref().unwrap().page(3).center() - reader.scroll_offset
+        };
+        let pointer = point(&reader);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![egui::Event::PointerMoved(pointer), egui::Event::Zoom(10.)],
+        );
+        assert!((pointer - point(&reader)).length() < 1.);
+        assert_eq!(reader.page, 3);
+        assert_eq!(reader.magnification(), Some(1.));
+        frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::Num2, Modifiers::COMMAND)],
+        );
+        assert_eq!(reader.fit, Fit::Width);
+        assert!((reader.magnification().unwrap() - (TEST_VIEW.x - 40.) / 800.).abs() < 0.001);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::Num0, Modifiers::COMMAND)],
+        );
+        assert_eq!(reader.fit, Fit::Page);
+        assert!(
+            (reader.magnification().unwrap() - (TEST_VIEW.y - 40.) / (800. * POINT_SCALE)).abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn percentage_command_uses_current_page_in_mixed_overview() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        reader.info.as_mut().unwrap().pages = 8;
+        reader.page_sizes = [vec2(900., 400.), vec2(600., 800.)].repeat(4);
+        reader.navigate(2);
+        reader.zoom_to(0.1);
+        frame(&mut reader, &ctx, vec![]);
+        frame(
+            &mut reader,
+            &ctx,
+            vec![command(Key::Num1, Modifiers::COMMAND)],
+        );
+        let page = reader
+            .page_view
+            .unwrap()
+            .bounds
+            .translate(-reader.scroll_offset);
+        assert_eq!(reader.page, 2);
+        assert!(
+            (page.top() - 20.).abs() < 1. && page.left() > 19.,
+            "{page:?}"
+        );
+    }
+
+    #[test]
+    fn percentage_toolbar_fits_minimum_window_with_large_page_numbers() {
+        let (mut reader, _requests) = reader();
+        let ctx = Context::default();
+        appearance::configure(&ctx);
+        let draw = |reader: &mut Reader, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 470.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    reader.shortcuts(ctx);
+                    reader.toolbar(ctx);
+                },
+            )
+        };
+        reader.info.as_mut().unwrap().pages = 99999;
+        reader.page = 88887;
+        let output = draw(&mut reader, vec![]);
+        let view = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == "檢視" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("View menu is present");
+        assert!(view.right() < 610., "view menu at {view:?}");
+    }
+
+    #[test]
+    fn percentage_entry_commits_valid_values_and_discards_invalid_edits() {
+        let (mut reader, _requests) = reader();
+        reader.page_text.insert(0, None);
+        let ctx = Context::default();
+        let draw = |reader: &mut Reader, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, TEST_VIEW)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    reader.shortcuts(ctx);
+                    reader.toolbar(ctx);
+                    reader.canvas(ctx);
+                },
+            );
+        };
+        draw(&mut reader, vec![]);
+        let id = reader.zoom_id();
+        let edit = |reader: &mut Reader, text: &str| {
+            let at = ctx.read_response(id).unwrap().rect.center();
+            draw(
+                reader,
+                vec![egui::Event::PointerMoved(at), pointer(at, true)],
+            );
+            draw(reader, vec![pointer(at, false)]);
+            draw(reader, vec![egui::Event::Text(text.into())]);
+        };
+        edit(&mut reader, "137.5%");
+        draw(&mut reader, vec![command(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(reader.magnification(), Some(1.375));
+        edit(&mut reader, "801");
+        draw(&mut reader, vec![command(Key::Enter, Modifiers::NONE)]);
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(reader.magnification(), Some(1.375));
+        draw(&mut reader, vec![command(Key::Escape, Modifiers::NONE)]);
+        assert!(!ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(reader.magnification(), Some(1.375));
+        edit(&mut reader, "75");
+        draw(&mut reader, vec![command(Key::Tab, Modifiers::NONE)]);
+        draw(&mut reader, vec![]);
+        assert_eq!(reader.magnification(), Some(0.75));
+
+        edit(&mut reader, "250");
+        reader.select_tab(Some((78, self::reader().0.info.unwrap())), None);
+        draw(&mut reader, vec![]);
+        assert_ne!(id, reader.zoom_id());
+        assert!(!ctx.memory(|m| m.has_focus(reader.zoom_id())));
+        assert_eq!(reader.fit, Fit::Page);
+    }
+
+    #[test]
+    fn percentage_steps_stop_at_the_limit_even_when_fit_is_outside_it() {
+        let (mut reader, _requests) = reader();
+        for (before, step) in [(0.08, 0.8), (0.1, 0.8), (8., 1.25), (9., 1.25)] {
+            reader.zoom_by(step);
+            assert!(!reader.apply_zoom(1., before));
+            assert_eq!(reader.fit, Fit::Page);
+        }
+        assert!(reader.apply_zoom(1.25, 7.5));
+        assert_eq!(reader.magnification(), Some(8.));
+        assert!(reader.apply_zoom(0.8, 0.11));
+        assert_eq!(reader.magnification(), Some(0.1));
+    }
+
+    #[test]
     fn fit_width_preserves_per_tab_history_and_scrolling_does_not_add_stops() {
         let (mut reader, _requests) = reader();
         let ctx = Context::default();
@@ -4934,10 +6322,10 @@ mod interaction_tests {
         assert!(start.y > 0.2);
         reader.navigate(2);
         frame(&mut reader, &ctx, vec![]);
-        reader.zoom_step = 1.2;
+        reader.zoom_by(1.2);
         frame(&mut reader, &ctx, vec![]);
         let dest = reader.current_place();
-        assert_eq!(dest.fit, Fit::Manual);
+        assert_eq!(dest.fit, Fit::Percent);
         reader.select_tab(Some((2, info())), None);
         reader.travel(true);
         assert_eq!(reader.fit, Fit::Page);
@@ -4959,7 +6347,7 @@ mod interaction_tests {
             vec![command(Key::ArrowRight, Modifiers::ALT)],
         );
         assert_eq!(reader.page, 2);
-        assert_eq!(reader.fit, Fit::Manual);
+        assert_eq!(reader.fit, Fit::Percent);
         assert_eq!(reader.zoom, dest.zoom);
         reader.travel(true);
         reader.navigate(3);
@@ -4987,6 +6375,7 @@ mod interaction_tests {
         first.restore_place(Place {
             page: 2,
             continuous: false,
+            facing: Facing::default(),
             fit: Fit::Width,
             zoom: 1.,
             x: 0.5,
@@ -5022,7 +6411,7 @@ mod interaction_tests {
                     target: LinkTarget::Web(url.clone()),
                 }],
                 size: vec2(600., 800.),
-                has_image: false,
+                pictures: vec![],
                 runs: vec![],
                 objects: vec![],
                 annotations: vec![],
@@ -5112,7 +6501,7 @@ mod interaction_tests {
             let mut text = PageText {
                 links: Vec::new(),
                 size: vec2(984., 215.),
-                has_image: false,
+                pictures: vec![],
                 runs: vec![],
                 objects: vec![],
                 annotations: vec![],
@@ -5198,7 +6587,7 @@ mod interaction_tests {
             1,
             Some(PageText {
                 links: Vec::new(),
-                has_image: false,
+                pictures: vec![],
                 tilted: Vec::new(),
                 size: reader.page_sizes[1],
                 glyphs: ['A', 'B']

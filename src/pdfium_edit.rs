@@ -1,5 +1,6 @@
 use std::ffi::{c_int, c_ulong, c_void};
 use std::mem::MaybeUninit;
+pub(crate) mod visual_marks;
 
 use anyhow::{Result, ensure};
 use pdfium_render::prelude::{Pdfium, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor};
@@ -116,25 +117,34 @@ pub fn annotation_styles(
     (flags.len() == count).then_some(flags)
 }
 
-pub fn move_page(
+pub fn move_pages(
     engine: &Pdfium,
     source: &[u8],
-    from: i32,
+    from: &[i32],
     to: i32,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    ensure!(
+        !from.is_empty() && from.windows(2).all(|w| w[0] < w[1]),
+        "所選頁面順序無效"
+    );
+    let len = i32::try_from(from.len())?;
     rewrite(
         engine,
         source,
         limit,
-        "無法移動此頁",
+        "無法移動所選頁面",
         |bindings, document| {
-            // The handle belongs to this working copy, and the single index lives through the call.
+            // SAFETY: the handle belongs to this working copy. The ordered
+            // slice stays live for this single, synchronous PDFium call.
             unsafe {
                 let count = bindings.FPDF_GetPageCount(document.cast());
-                (0..count).contains(&from)
-                    && (0..count).contains(&to)
-                    && bindings.FPDF_MovePages(document.cast(), &from, 1, to) != 0
+                from[0] >= 0
+                    && from[from.len() - 1] < count
+                    && (0..=count - len).contains(&to)
+                    && bindings.FPDF_MovePages(document.cast(), from.as_ptr(), len as c_ulong, to)
+                        != 0
+                    && bindings.FPDF_GetPageCount(document.cast()) == count
             }
         },
     )

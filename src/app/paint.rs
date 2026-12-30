@@ -25,6 +25,15 @@ pub(super) fn rgb([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+pub(super) fn color_name(color: Rgb) -> String {
+    MARKERS
+        .iter()
+        .chain(PENS.iter())
+        .chain([("墨藍色", review::INK)].iter())
+        .find_map(|(label, value)| (*value == color).then(|| (*label).to_owned()))
+        .unwrap_or_else(|| format_hex(color))
+}
+
 fn format_hex([r, g, b]: Rgb) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }

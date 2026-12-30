@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tomllib
@@ -83,6 +84,19 @@ def review():
     return result
 
 
+def check_build_paths(name, data):
+    """Reject compiler source paths from this checkout, profile or target."""
+    roots = {Path.home(), Path.cwd(), Path(os.environ.get("CARGO_TARGET_DIR") or "target").resolve()}
+    if os.environ.get("CARGO_HOME"):
+        roots.add(Path(os.environ["CARGO_HOME"]).resolve())
+    for root in roots:
+        if root.parent == root:
+            continue
+        for prefix in (str(root) + os.sep, root.as_posix() + "/"):
+            if prefix.encode() in data or prefix.encode("utf-16le") in data:
+                raise SystemExit(f"Local build path in {name}. Rebuild with package-windows.ps1")
+
+
 def verify_zip(path, reviewed):
     root = Path(subprocess.check_output(["rustc", "--print", "sysroot"],
                                         text=True).strip())
@@ -90,17 +104,30 @@ def verify_zip(path, reviewed):
     expected["LICENSE"] = Path("LICENSE")
     expected[RUNTIME] = root / "share/doc/rust" / RUNTIME
     expected["README.md"] = Path("README.md")
-    expected["RDF.exe"] = Path("target") / TARGET / "release/rdf.exe"
+    release = Path(os.environ.get("CARGO_TARGET_DIR") or "target") / TARGET / "release"
+    expected["RDF.exe"] = release / "rdf.exe"
+    expected["rdf-guard.exe"] = release / "rdf-guard.exe"
     with zipfile.ZipFile(path) as archive:
         prefix = path.stem + "/"
         names = [prefix + name for name in [*expected, "pdfium.dll"]]
         if sorted(archive.namelist()) != sorted(names):
             raise SystemExit("Unexpected or missing ZIP entries")
+        for name in ("RDF.exe", "rdf-guard.exe"):
+            if not expected[name].is_file() or not expected[name].stat().st_size:
+                raise SystemExit(f"Missing or empty {name}")
+        helper, desktop = expected["rdf-guard.exe"], expected["RDF.exe"]
+        if (helper.stat().st_size == desktop.stat().st_size
+                and helper.read_bytes() == desktop.read_bytes()):
+            raise SystemExit("rdf-guard.exe duplicates the desktop executable")
         for name, source in expected.items():
-            if archive.read(prefix + name) != source.read_bytes():
+            data = archive.read(prefix + name)
+            if data != source.read_bytes():
                 raise SystemExit(f"Incorrect ZIP entry: {name}")
+            if name.endswith(".exe"):
+                check_build_paths(name, data)
         if digest(archive.read(prefix + "pdfium.dll")) != reviewed["pdfium.dll"]:
             raise SystemExit("Unreviewed PDFium binary")
+        print(f"RDF.exe {desktop.stat().st_size:,} bytes, rdf-guard.exe {helper.stat().st_size:,} bytes")
 
 
 def main():

@@ -241,7 +241,7 @@ impl Reader {
         let content = card.shrink(34.0);
         let left = content.left_top();
         let heading = if drag {
-            "放開以開啟 PDF"
+            "放開以開啟文件"
         } else {
             "PDF 閱讀與編輯"
         };
@@ -255,20 +255,23 @@ impl Reader {
         painter.text(
             left + vec2(0.0, 52.0),
             Align2::LEFT_TOP,
-            "將 PDF 拖放到這裡，或建立新文件。",
+            "拖放 PDF 或 Office 文件，或建立新文件。",
             FontId::proportional(15.0),
             colors.muted,
         );
         paint_sheet(&painter, content.right_top() + vec2(-46.0, 35.0), colors);
         let button_width = (content.width() - 12.0) * 0.5;
+        let compact = base < 303.;
+        let top = if compact { 78. } else { 105. };
+        let gap = if compact { 47. } else { 58. };
         let control = |ui: &mut Ui, column: usize, row: usize, label: &str, shortcut: &str| {
             let active = row == 0 && column == 0;
             let rect = Rect::from_min_size(
                 left + vec2(
                     column as f32 * (button_width + 12.0),
-                    105.0 + row as f32 * 58.0,
+                    top + row as f32 * gap,
                 ),
-                vec2(button_width, 45.0),
+                vec2(button_width, if compact { 38. } else { 45. }),
             );
             let button = if active {
                 primary(label, colors)
@@ -301,7 +304,17 @@ impl Reader {
             if control(ui, 0, 1, "從圖片建立 PDF", "") {
                 self.choose_images();
             }
-            if control(ui, 1, 1, "開啟範例", "") {
+            if control(ui, 1, 1, "從 Office 建立 PDF", "") {
+                self.choose_office();
+            }
+            let example = Rect::from_min_size(
+                pos2(content.right() - 92., card.top() + base - 61.),
+                vec2(92., 30.),
+            );
+            if ui
+                .put(example, Button::new("開啟範例").frame(false))
+                .clicked()
+            {
                 self.request(Request::Example);
             }
         });
@@ -316,11 +329,11 @@ impl Reader {
                 ),
                 rows,
             );
-        } else if base >= 292. {
+        } else {
             painter.text(
-                content.left_bottom() + vec2(0.0, 5.0),
+                content.left_bottom() + vec2(0.0, if compact { 0.0 } else { 5.0 }),
                 Align2::LEFT_BOTTOM,
-                "支援 PDF、PNG 與 JPEG",
+                "PDF、PNG、JPEG、DOCX、XLSX、PPTX",
                 FontId::proportional(13.0),
                 colors.muted,
             );

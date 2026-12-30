@@ -227,7 +227,7 @@ def verify_underlines(root, cases):
     print(f"Verified {count} saved underlines against the original scanned headings.")
 
 
-def verify_portable(root, executable):
+def verify_portable(root, executable, screenshots=False):
     """Run the actual application through AccessKit without moving the system pointer."""
     if not shutil.which("pwsh"):
         raise SystemExit("The optional desktop check needs PowerShell 7 (pwsh).")
@@ -248,7 +248,7 @@ def verify_portable(root, executable):
         subprocess.run(
             ["pwsh", "-NoProfile", "-File", str(REPO / "scripts" / "verify_packaged_ocr.ps1"),
              "-Executable", str(executable.resolve(strict=True)), "-TestFolder", str(root),
-             "-Language", language], check=True
+             "-Language", language, *(["-Screenshots"] if screenshots else [])], check=True
         )
     verify(root, cases)
 
@@ -257,11 +257,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, metavar="RDF.exe",
                         help="Check a portable EXE on an interactive Windows desktop with PowerShell 7")
+    parser.add_argument("--evidence", type=Path, metavar="DIR",
+                        help="Keep synthetic PDFs and window captures in a new folder with --package")
     args = parser.parse_args()
+    if args.evidence is not None and not args.package:
+        parser.error("--evidence requires --package")
     if os.name != "nt" or not shutil.which("pdftoppm"):
         raise SystemExit("Run on Windows with pdftoppm on PATH.")
     dist = REPO / "dist"
     dist.mkdir(exist_ok=True)
+    if args.evidence is not None:
+        args.evidence.mkdir(parents=True, exist_ok=False)
+        verify_portable(args.evidence.resolve(), args.package, screenshots=True)
+        return
     with tempfile.TemporaryDirectory(dir=dist, prefix="windows-ocr-") as temp:
         root = Path(temp)
         if args.package:

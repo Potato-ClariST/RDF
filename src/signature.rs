@@ -11,17 +11,31 @@ use zeroize::Zeroizing;
 const RESERVED: usize = 32768;
 const MARKER: &[u8] = b"1111111111 2222222222 3333333333";
 
+pub use native::{Chain, Evidence, Identity, Revocation};
+
+#[derive(Debug)]
 pub struct Report {
-    pub identity: Option<native::Identity>,
+    pub identity: Option<Identity>,
     pub complete: bool,
-    pub message: &'static str,
+    pub message: String,
+    pub revision: Option<Revision>,
 }
 
-fn failed(message: &'static str) -> Report {
+#[derive(Debug)]
+pub struct Revision {
+    pub format: String,
+    pub covered: usize,
+    pub total: usize,
+    pub xref: usize,
+    pub newer: bool,
+}
+
+fn failed(message: impl Into<String>) -> Report {
     Report {
         identity: None,
         complete: false,
-        message,
+        message: message.into(),
+        revision: None,
     }
 }
 
@@ -170,57 +184,71 @@ fn unpad(bytes: &[u8]) -> Result<&[u8]> {
     Ok(&bytes[..end])
 }
 
-fn verify_one(source: &[u8], doc: &Document, contents: &[u8]) -> Result<Report> {
-    let mut signatures = doc
-        .objects
-        .values()
-        .filter_map(|o| o.as_dict().ok())
-        .filter(|d| {
-            d.has(b"ByteRange")
-                && d.get(b"Contents").and_then(Object::as_str).ok() == Some(contents)
-        });
-    let signature = signatures.next().context("無法讀取簽章")?;
-    ensure!(signatures.next().is_none(), "重複的簽章欄位");
-    let filter = signature.get(b"SubFilter")?.as_name()?;
-    if !matches!(filter, b"adbe.pkcs7.detached" | b"ETSI.CAdES.detached") {
-        return Ok(failed("尚未支援這種簽章格式"));
-    }
-    let range = signature.get(b"ByteRange")?.as_array()?;
-    ensure!(range.len() == 4 && range[0].as_i64()? == 0, "簽章範圍錯誤");
-    let start = usize::try_from(range[1].as_i64()?)?;
-    let end = usize::try_from(range[2].as_i64()?)?;
-    let last = end
-        .checked_add(usize::try_from(range[3].as_i64()?)?)
-        .context("簽章範圍錯誤")?;
-    ensure!(
-        start > 0 && start < end && end < last && last <= source.len(),
-        "簽章範圍錯誤"
-    );
-    check_gap(&source[start..end], contents)?;
-    let identity = native::verify([&source[..start], &source[end..last]], unpad(contents)?)?;
-    let complete = last == source.len();
-    Ok(Report {
-        identity: Some(identity),
-        complete,
-        message: if complete {
-            "簽署內容完整"
-        } else {
-            "簽署後有新增內容，簽章未涵蓋目前整份文件"
-        },
-    })
+fn verify_one(
+    source: &[u8],
+    doc: &Document,
+    contents: &[u8],
+    policy: &native::Policy,
+) -> Result<Report> {
+    let (revision, parts) = revision::inspect(source, doc, contents)?;
+    let format = revision.format.as_str();
+    let identity = match format {
+        "adbe.pkcs7.detached" | "ETSI.CAdES.detached" => {
+            native::verify(parts, unpad(contents)?, policy)
+        }
+        "ETSI.RFC3161" => native::document_stamp(parts, unpad(contents)?, policy),
+        _ => Err(anyhow::anyhow!("尚未支援這種簽章格式")),
+    };
+    let complete = revision.covered == revision.total;
+    let mut report = match identity {
+        Ok(identity) => {
+            let message = if !complete {
+                if revision.newer {
+                    "簽署版本完整，後續版本未受此簽章涵蓋"
+                } else {
+                    "簽署版本完整，檔尾有未簽署資料"
+                }
+            } else if format == "ETSI.RFC3161" {
+                "文件時間戳與內容吻合"
+            } else {
+                "簽署內容完整"
+            };
+            Report {
+                identity: Some(identity),
+                complete,
+                message: message.into(),
+                revision: None,
+            }
+        }
+        Err(error) => failed(error.to_string()),
+    };
+    report.revision = Some(revision);
+    Ok(report)
 }
+
+mod revision;
+#[cfg(test)]
+pub(crate) mod verification;
 
 pub fn inspect(source: &[u8], pdf: &PdfDocument<'_>) -> Vec<Report> {
     let Ok(doc) = Document::load_mem(source) else {
         return vec![failed("無法讀取簽章資料")];
     };
-    pdf.signatures()
+    let policy = native::Policy::default();
+    const MAX: usize = 64;
+    let mut reports = pdf
+        .signatures()
         .iter()
+        .take(MAX)
         .map(|s| {
-            verify_one(source, &doc, &s.bytes())
-                .unwrap_or_else(|_| failed("驗證失敗，文件已變更或簽章無效"))
+            verify_one(source, &doc, &s.bytes(), &policy).unwrap_or_else(|e| failed(e.to_string()))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    reports.sort_by_key(|r| r.revision.as_ref().map_or(usize::MAX, |r| r.covered));
+    if pdf.signatures().len() as usize > MAX {
+        reports.push(failed("超過 64 個簽章，其餘未檢查"))
+    }
+    reports
 }
 
 #[cfg(test)]

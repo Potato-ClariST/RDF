@@ -42,6 +42,8 @@ jobs:
       - run: cargo fmt --check
       - name: Check locked dependencies and Windows distribution notices
         run: python3 scripts/check_licenses.py
+      - name: Check the portable ZIP manifest with synthetic files
+        run: python3 scripts/test_windows_package.py
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Verify and install PDFium
         run: python3 scripts/fetch_pdfium.py .rdf-runtime
@@ -50,7 +52,7 @@ jobs:
           RDF_PDFIUM_DIR: ${{ github.workspace }}/.rdf-runtime
         run: cargo test --locked
       - name: Build optimized application
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin rdf
 
   windows:
     # The Release workflow runs its own Windows tests on the optimized build.
@@ -71,4 +73,6 @@ jobs:
         shell: pwsh
         run: |
           $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
+          cargo build --locked --bin rdf --bin rdf-guard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked

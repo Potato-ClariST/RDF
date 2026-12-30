@@ -1,5 +1,6 @@
 //! Author standard AcroForm fields without rebuilding a document's form tree.
 //! Existing widgets with unsupported dependencies remain available for filling.
+pub(crate) mod advanced;
 mod appearance;
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{Pos2, Rect, pos2};
@@ -302,6 +303,16 @@ fn verify_widget(pdf: &Document, widget: &Dictionary, page: ObjectId) -> Result<
 }
 
 fn target(pdf: &Document, page: &PdfPage<'_>, tree: &Tree, index: usize) -> Result<Target> {
+    inspect_target(pdf, page, tree, index, false)
+}
+
+fn inspect_target(
+    pdf: &Document,
+    page: &PdfPage<'_>,
+    tree: &Tree,
+    index: usize,
+    allow_calculated: bool,
+) -> Result<Target> {
     let object = tree
         .annotations
         .get(index)
@@ -329,8 +340,15 @@ fn target(pdf: &Document, page: &PdfPage<'_>, tree: &Tree, index: usize) -> Resu
         .position(|v| v.as_reference().ok() == Some(parent))
         .context(UNSUPPORTED)?;
     let form_flags = flags(pdf, field)?;
-    let kind = Kind::read(field, form_flags)?;
     let owned = field.get(b"RDFLayout").and_then(Object::as_i64).ok() == Some(1);
+    let kind = Kind::read(
+        field,
+        if allow_calculated && owned && field.has(b"RDFRule") {
+            form_flags & !1
+        } else {
+            form_flags
+        },
+    )?;
     let mut choices = Vec::new();
     let mut first = index;
     let mut last = index;
@@ -646,6 +664,7 @@ impl Change {
             Self::Add { bounds, spec } | Self::Update { bounds, spec, .. } => (*bounds, spec),
             Self::Remove { .. } => {
                 let old = old.context(UNSUPPORTED)?;
+                advanced::may_remove(&pdf, &tree, old.id)?;
                 let calculations = array(&pdf, &tree.form, b"CO")?;
                 ensure!(
                     !calculations

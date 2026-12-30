@@ -2,19 +2,13 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) enum Fit {
-    #[default]
-    Page,
-    Width,
-    Manual,
-}
-
 /// Content coordinates survive a different window size, DPI or sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Place {
     pub page: i32,
     pub continuous: bool,
+    #[serde(default)]
+    pub facing: Facing,
     pub fit: Fit,
     pub zoom: f32,
     // Centre x and top y of the viewport relative to the current sheet.
@@ -25,7 +19,10 @@ pub(super) struct Place {
 impl Place {
     pub fn valid(self) -> bool {
         self.page >= 0
-            && (0.25..=8.).contains(&self.zoom)
+            && match self.fit {
+                Fit::Percent => (0.1..=8.).contains(&self.zoom),
+                _ => (0.25..=8.).contains(&self.zoom),
+            }
             && self.x.is_finite()
             && self.y.is_finite()
             && self.x.abs() < 100.
@@ -34,8 +31,15 @@ impl Place {
 
     pub fn offset(self, bounds: Rect, viewport: Vec2) -> Vec2 {
         let p = bounds.min + vec2(self.x, self.y) * bounds.size();
-        (p.to_vec2() - vec2(viewport.x * 0.5, if self.continuous { 20. } else { 19. }))
-            .max(Vec2::ZERO)
+        (p.to_vec2() - vec2(viewport.x * 0.5, self.margin())).max(Vec2::ZERO)
+    }
+
+    fn margin(self) -> f32 {
+        if self.continuous || self.facing.enabled {
+            20.
+        } else {
+            19.
+        }
     }
 }
 
@@ -57,6 +61,97 @@ impl History {
 }
 
 impl Reader {
+    pub(super) fn includes_page(&self, page: i32) -> bool {
+        (0..self.count()).contains(&page)
+            && (self.continuous
+                || self
+                    .facing
+                    .row(self.page as usize, self.count() as usize)
+                    .contains(&(page as usize)))
+    }
+
+    pub(super) fn visible_layout(&self) -> Facing {
+        if self.reading.single_column() {
+            Facing::default()
+        } else {
+            self.facing
+        }
+    }
+
+    pub(super) fn turn_row(&mut self, forward: bool) {
+        let count = self.count() as usize;
+        let row = self.visible_layout().row(self.page as usize, count);
+        let target = if forward {
+            (row.end < count).then_some(row.end)
+        } else {
+            row.start
+                .checked_sub(1)
+                .map(|i| self.visible_layout().row(i, count).start)
+        };
+        if let Some(page) = target {
+            self.navigate(page as i32);
+        }
+    }
+
+    fn set_reading_mode(&mut self, continuous: bool, facing: Facing) {
+        if (self.continuous, self.facing) == (continuous, facing) {
+            return;
+        }
+        self.continuous = continuous;
+        self.facing = facing;
+        self.strip = None;
+        self.reset_scroll =
+            self.fit == Fit::Page || self.page_view.is_none_or(|v| v.index != self.page);
+        // Fixed and scrolling spreads have separate ScrollAreas. Their first
+        // row can have exactly the same geometry, so the normal resize logic
+        // alone would leave the destination at an unrelated saved offset.
+        self.restored_scroll =
+            (!self.reset_scroll).then_some(self.restored_scroll.unwrap_or(self.scroll_offset));
+        if let Some(p) = &mut self.pending_place {
+            p.continuous = continuous;
+            p.facing = facing;
+        }
+    }
+
+    pub(super) fn reading_menu(&mut self, ui: &mut Ui) {
+        // Two short rows leave room for fit and history commands on small screens.
+        for (enabled, single, scrolling) in
+            [(false, "單頁", "連續捲動"), (true, "對頁", "連續對頁")]
+        {
+            ui.horizontal(|ui| {
+                for (continuous, title) in [(false, single), (true, scrolling)] {
+                    let selected = self.continuous == continuous && self.facing.enabled == enabled;
+                    if ui
+                        .add_sized([80., 25.], Button::selectable(selected, title))
+                        .clicked()
+                    {
+                        self.set_reading_mode(
+                            continuous,
+                            Facing {
+                                enabled,
+                                ..self.facing
+                            },
+                        );
+                        ui.close();
+                    }
+                }
+            });
+        }
+        let mut facing = self.facing;
+        if ui
+            .add_enabled(
+                facing.enabled,
+                Checkbox::new(&mut facing.cover, "封面獨立顯示"),
+            )
+            .on_hover_text("首頁單獨成行，其後從第 2、3 頁開始配對")
+            .on_disabled_hover_text("請先選擇對頁或連續對頁")
+            .changed()
+        {
+            self.set_reading_mode(self.continuous, facing);
+            ui.close();
+        }
+    }
+
     pub(super) fn current_place(&self) -> Place {
         if let Some(p) = self.pending_place {
             return p;
@@ -64,6 +159,7 @@ impl Reader {
         let mut place = Place {
             page: self.page,
             continuous: self.continuous,
+            facing: self.facing,
             fit: self.fit,
             zoom: self.zoom,
             x: 0.5,
@@ -73,10 +169,7 @@ impl Reader {
             && let Some(view) = self.page_view.filter(|v| v.index == self.page)
         {
             let pos = self.restored_scroll.unwrap_or(self.scroll_offset)
-                + vec2(
-                    view.viewport.x * 0.5,
-                    if self.continuous { 20. } else { 19. },
-                );
+                + vec2(view.viewport.x * 0.5, place.margin());
             let rel = (pos - view.bounds.min.to_vec2()) / view.bounds.size();
             place.x = rel.x;
             place.y = rel.y;
@@ -96,9 +189,10 @@ impl Reader {
         self.selection = None;
         self.set_tool(PageTool::Select);
         self.continuous = place.continuous;
+        self.facing = place.facing;
         self.fit = place.fit;
         self.zoom = place.zoom;
-        self.zoom_step = 1.;
+        self.zoom_controls = Default::default();
         self.restored_scroll = None;
         self.focus_page(place.page);
         self.pending_place = Some(place);
@@ -129,6 +223,13 @@ impl Reader {
             if next != place && next.page < self.info.as_ref().map_or(0, |i| i.pages) {
                 History::push(to, place);
                 self.restore_place(next);
+                let action = if back { "已返回" } else { "已前往" };
+                let shortcut = if back {
+                    "Alt+→ 前進"
+                } else {
+                    "Alt+← 返回"
+                };
+                self.status = format!("{action}第 {} 頁 · {shortcut}", next.page + 1);
                 return;
             }
         }
@@ -181,7 +282,8 @@ impl Reader {
     pub(super) fn fit_width(&mut self) {
         self.fit = Fit::Width;
         self.zoom = 1.;
-        self.zoom_step = 1.;
+        self.zoom_controls = Default::default();
+        self.pending_place = None;
         self.restored_scroll = None;
     }
 
@@ -208,6 +310,7 @@ impl Reader {
                 self.restore_place(Place {
                     page,
                     continuous: self.continuous,
+                    facing: self.facing,
                     fit,
                     zoom,
                     x: 0.5,

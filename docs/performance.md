@@ -1,5 +1,37 @@
 # RDF on Windows x64
 
+## Windows x64 v0.1.0
+
+The portable ZIP is **7,951,151 bytes**. Its ten extracted files total 19,886,644 bytes, including RDF.exe (8,954,368 bytes), rdf-guard.exe (633,856 bytes), PDFium and notices. The whole program did not reach the 100× size or speed target.
+
+This run used Rust 1.101.0 and a 7,569,153-byte [generated ledger](../scripts/performance_fixture.py) with 270 pages. These are medians of seven in-process measurements. They exclude application startup, the event queue and display latency. The first search matched on page 1. A later match can take longer to appear. See the [individual samples](performance-stable-samples.csv).
+
+| Operation | Time in ms |
+| --- | ---: |
+| Open an existing PDF | 2.3114 |
+| Render a page | 5.7554 |
+| Draw eight thumbnails | 8.0879 |
+| First results | 8.6439 |
+| Complete a first search | 207.9390 |
+| Repeat the same search on the prepared document | 0.1600 |
+| Undo a rotation | 0.1696 |
+| Redo the rotation | 0.1229 |
+| Save | 10.8466 |
+
+For the [1,600-page atlas](organizer.md) the three in-memory batch splits took 110.993, 118.807 and 129.729 ms. All 1,600 output files matched the individual extractions byte for byte. The individual extractions took 72,250.685 ms in total. The batch measurement excludes disk writes, thumbnail generation and window updates. On Windows the actual export was also checked separately by reopening each PDF and rendering twelve samples.
+
+To repeat the measurements, install the dependencies described in the [build instructions](../README.md), then run these commands from the project root in PowerShell with new output paths.
+
+```powershell
+python scripts/fetch_pdfium.py .rdf-runtime
+python scripts/performance_fixture.py dist/bench/ledger.pdf
+python scripts/verify_organizer.py dist/bench --prepare-stress
+$env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
+$env:RDF_BENCH_PDF = (Resolve-Path dist/bench/ledger.pdf).Path
+$env:RDF_BENCH_SPLIT = (Resolve-Path dist/bench/Atlas.pdf).Path
+cargo test --release --locked --target x86_64-pc-windows-msvc --bin rdf measure_ -- --ignored --nocapture --test-threads=1
+```
+
 ## Continuous scrolling, colours and search in alpha.14
 
 On a 270-page ledger with a match on page 1, the first batch was ready in **8.61 ms**. Waiting for the full unprepared search took 236.86 ms, up 3.5% from alpha.13. The worker yields between batches to let a page draw or an edit proceed. Results for a term appearing late in the file can take longer to arrive. Worker timings exclude the request queue, page rendering and display latency.

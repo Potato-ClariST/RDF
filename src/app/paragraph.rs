@@ -1,6 +1,6 @@
 //! Scope and settings are part of the draft, never shared across tabs.
 use super::*;
-use crate::placed_text::paragraph::{Change, Group, join_lines};
+use crate::placed_text::paragraph::{Alignment, Change, Group, join_lines};
 
 pub(super) struct Draft {
     group: Group,
@@ -10,6 +10,7 @@ pub(super) struct Draft {
     alternate: Option<String>,
     width: f32,
     leading: f32,
+    alignment: Alignment,
     pub preview: Option<(TextureHandle, usize)>,
 }
 
@@ -21,6 +22,7 @@ impl Draft {
             leading: group.leading,
             offset: object - group.start,
             alternate: None,
+            alignment: group.alignment,
             group,
             enabled: false,
             joined: false,
@@ -92,6 +94,14 @@ impl Draft {
                 changed = true;
             }
             ui.horizontal(|ui| {
+                ui.label("對齊");
+                for (align, title) in Alignment::ALL {
+                    changed |= ui
+                        .selectable_value(&mut self.alignment, align, title)
+                        .changed();
+                }
+            });
+            ui.horizontal(|ui| {
                 let label = ui.label("欄寬");
                 changed |= ui
                     .add(
@@ -117,11 +127,12 @@ impl Draft {
                     .changed();
                 if ui
                     .button("重設")
-                    .on_hover_text("恢復建議欄寬及原有行距")
+                    .on_hover_text("恢復原有對齊、建議欄寬及行距")
                     .clicked()
                 {
                     self.width = self.group.width;
                     self.leading = self.group.leading;
+                    self.alignment = self.group.alignment;
                     changed = true;
                 }
             });
@@ -141,6 +152,8 @@ impl Draft {
             text,
             width: self.width,
             leading: self.leading,
+            alignment: self.alignment,
+            source: self.group.alignment,
             local_font,
         }
     }
@@ -149,13 +162,25 @@ impl Draft {
         if let Some((texture, rows)) = &self.preview {
             ui.label(RichText::new(format!("排版預覽  ·  {rows} 行")).color(colors.muted));
             let size = texture.size_vec2();
-            let target = (ui.available_width() / size.x).min(1.0);
-            let height = (ui.ctx().content_rect().height() - 412.).clamp(62., 196.);
+            let height = match ui.ctx().content_rect().height() {
+                h if h < 570. => (h - 359.).clamp(80., 155.),
+                h => (h - 452.).clamp(104., 196.),
+            };
+            let width_scale = (ui.available_width() / size.x).min(1.);
+            let target = if *rows <= 3 {
+                width_scale.min((height / size.y).max(0.65 * width_scale))
+            } else {
+                width_scale
+            };
             ScrollArea::vertical()
                 .id_salt("paragraph_preview")
                 .max_height(height)
                 .show(ui, |ui| {
-                    ui.add(egui::Image::new((texture.id(), size * target)).corner_radius(3.));
+                    ui.add(
+                        egui::Image::new((texture.id(), size * target))
+                            .alt_text(format!("段落排版預覽，{rows} 行"))
+                            .corner_radius(3.),
+                    );
                 });
         }
     }
@@ -173,6 +198,7 @@ mod tests {
             width: 150.,
             leading: 1.3,
             font: "Helvetica".into(),
+            alignment: Alignment::Left,
             height: 14.,
         };
         let mut draft = Draft {
@@ -183,6 +209,7 @@ mod tests {
             alternate: None,
             width: 150.,
             leading: 1.3,
+            alignment: Alignment::Left,
             preview: None,
         };
         let mut value = "Corrected".to_owned();

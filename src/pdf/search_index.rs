@@ -1,7 +1,10 @@
 //! Index only visible text. Each cache belongs to one document revision.
 //! Once the budget is full, remaining pages are searched on demand.
 use super::{Match, PdfDocument, visible_text};
-use crate::job::Job;
+use crate::{
+    job::Job,
+    page_text::search::{SearchOptions, Term, fold},
+};
 use std::time::{Duration, Instant};
 
 /// One request and all its continuations share a cancellation flag. A missing
@@ -9,6 +12,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Query {
     pub text: String,
+    pub options: SearchOptions,
     pub job: Job,
     pub next: Option<i32>,
 }
@@ -17,6 +21,7 @@ impl Query {
     pub fn new(text: &str) -> Self {
         Self {
             text: text.trim().into(),
+            options: SearchOptions::default(),
             job: Job::default(),
             next: Some(0),
         }
@@ -32,7 +37,7 @@ struct Page {
 
 impl Page {
     fn new(original: String) -> Self {
-        let folded = original.to_lowercase();
+        let folded = fold(&original);
         Self { original, folded }
     }
 
@@ -40,25 +45,62 @@ impl Page {
         size_of::<Self>() + 64 + self.original.capacity() + self.folded.capacity()
     }
 
-    fn find(&self, page: i32, query: &str) -> Option<Match> {
-        let mut hits = self.folded.match_indices(query);
-        let (first, _) = hits.next()?;
-        // ASCII case folding preserves byte offsets. For Unicode (e.g.
-        // U+0130) get the excerpt from the original lines as before.
-        let line = if self.original.is_ascii() && !query.contains('\n') {
+    fn find(&self, page: i32, query: &Term) -> Option<Match> {
+        let text = if query.options.match_case {
+            &self.original
+        } else {
+            &self.folded
+        };
+        let mut hits = query.ranges(text);
+        let first = hits.next()?.start;
+        // Folding may expand a glyph (e.g. U+0130), but never changes the
+        // line number. Show the first accepted hit, even after partial words.
+        let line = if query.options.match_case || self.original.is_ascii() {
             let start = self.original[..first].rfind('\n').map_or(0, |i| i + 1);
             self.original[start..].lines().next()
         } else {
-            self.original
-                .lines()
-                .find(|line| line.to_lowercase().contains(query))
+            let number = text[..first].bytes().filter(|&b| b == b'\n').count();
+            self.original.lines().nth(number)
+        };
+        let line = line.unwrap_or(&self.original);
+        let excerpt = if line.chars().nth(90).is_none() {
+            line.to_string()
+        } else {
+            // A long line can put the first match far beyond a 90-character
+            // preview. Map the folded byte index back to a source character.
+            let relative = first - text[..first].rfind('\n').map_or(0, |i| i + 1);
+            let mut offset = 0;
+            let index = line
+                .char_indices()
+                .find_map(|(i, ch)| {
+                    offset += if query.options.match_case {
+                        ch.len_utf8()
+                    } else {
+                        ch.to_lowercase().map(char::len_utf8).sum::<usize>()
+                    };
+                    (offset > relative).then_some(i)
+                })
+                .unwrap_or(0);
+            let start = line[..index]
+                .char_indices()
+                .rev()
+                .nth(23)
+                .map_or(0, |(i, _)| i);
+            let prefix = if start == 0 { "" } else { "…" };
+            let mut snippet = prefix.to_owned();
+            snippet.extend(line[start..].chars().take(90 - prefix.chars().count()));
+            snippet
         };
         Some(Match {
             page,
             count: 1 + hits.count(),
-            excerpt: line.unwrap_or(&self.original).chars().take(90).collect(),
+            excerpt,
         })
     }
+}
+
+pub(super) fn find_in(text: String, index: i32, term: &Term) -> Option<Match> {
+    Page::new(text).find(index, term)
 }
 
 fn read(pdf: &PdfDocument<'_>, index: i32) -> Option<String> {
@@ -103,11 +145,11 @@ impl Index {
     ) -> Vec<Match> {
         let count = pdf.pages().len();
         self.next_page = count;
-        let term = query.text.to_lowercase();
-        if term.is_empty() {
+        if query.text.is_empty() {
             query.next = None;
             return Vec::new();
         }
+        let term = query.options.term(&query.text);
         let start = Instant::now();
         let first = query.next.take().unwrap_or(count);
         let pages = (first..count).take_while(|i| {
@@ -142,7 +184,7 @@ impl Index {
     fn search_with(
         &mut self,
         pages: impl Iterator<Item = i32>,
-        query: &str,
+        query: &Term,
         limit: usize,
         mut read: impl FnMut(i32) -> Option<String>,
     ) -> Vec<Match> {
@@ -173,10 +215,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_result_preview_includes_the_actual_match() {
+        let page = Page::new(format!("{}Final NEEDLE tail", "İ頁 ".repeat(96)));
+        let hit = page
+            .find(0, &SearchOptions::default().term("needle"))
+            .unwrap();
+        assert!(hit.excerpt.contains("Final NEEDLE tail"));
+        assert!(hit.excerpt.chars().count() <= 90);
+    }
+
+    #[test]
+    fn word_final_sigma_agrees_between_index_and_glyphs() {
+        let page = Page::new("ΟΣ οσ ος".into());
+        let term = SearchOptions::default().term("ΟΣ");
+        let hit = page.find(0, &term).unwrap();
+        let glyphs = term.matches_in(page.original.chars());
+        assert_eq!((hit.count, glyphs.len()), (3, 3));
+    }
+
+    #[test]
+    fn filters_share_cached_pages_and_choose_the_first_matching_line() {
+        let mut index = Index::default();
+        let first = "İ頁 紀錄：Windows\nWINDOW\nWindow and Window.\nwindow_is_not_a_word";
+        for (match_case, whole_word, count, excerpt) in [
+            (false, false, 5, "İ頁 紀錄：Windows"),
+            (true, false, 3, "İ頁 紀錄：Windows"),
+            (false, true, 3, "WINDOW"),
+            (true, true, 2, "Window and Window."),
+        ] {
+            let term = SearchOptions {
+                match_case,
+                whole_word,
+            }
+            .term("Window");
+            let hit = index
+                .search_with(0..1, &term, LIMIT, |_| Some(first.into()))
+                .pop()
+                .unwrap();
+            assert_eq!((hit.count, hit.excerpt.as_str()), (count, excerpt));
+            let cached = index.search_with(0..1, &term, LIMIT, |_| panic!("cache miss"));
+            assert_eq!(cached[0].count, count);
+            assert_eq!(term.matches_in(first.chars()).len(), count);
+            let uncached = Index::default().search_with(0..1, &term, 1, |_| Some(first.into()));
+            assert_eq!(uncached[0].count, count);
+        }
+    }
+
+    #[test]
     fn excerpts_keep_case_and_offsets_after_line_breaks_and_unicode_expansion() {
         for text in ["12\r\nFinal LEDGER\nledger", "İ頁\nFinal LEDGER\r\nLedger"] {
             let page = Page::new(text.into());
-            let hit = page.find(0, "ledger").unwrap();
+            let hit = page
+                .find(0, &SearchOptions::default().term("ledger"))
+                .unwrap();
             assert_eq!(hit.count, 2);
             assert_eq!(hit.excerpt, "Final LEDGER");
         }
@@ -186,11 +277,12 @@ mod tests {
     fn indexed_and_uncached_search_agree_even_after_an_unreadable_page() {
         let mut index = Index::default();
         let mut calls = 0;
+        let window = SearchOptions::default().term("window");
         let read =
             |i| Some(["First\n頁面 Window", "missing", "WiNdOw window"][i as usize].to_string());
         assert_eq!(
             index
-                .search_with(0..3, "window", LIMIT, |i| {
+                .search_with(0..3, &window, LIMIT, |i| {
                     calls += 1;
                     if i == 1 { None } else { read(i) }
                 })
@@ -198,18 +290,23 @@ mod tests {
             2
         );
         assert_eq!(calls, 3);
-        let next = index.search_with(0..3, "missing", LIMIT, |i| {
-            calls += 1;
-            read(i)
-        });
+        let next = index.search_with(
+            0..3,
+            &SearchOptions::default().term("missing"),
+            LIMIT,
+            |i| {
+                calls += 1;
+                read(i)
+            },
+        );
         assert_eq!(next[0].page, 1);
         assert_eq!(calls, 4);
-        let hits = index.search_with(0..3, "window", LIMIT, |_| panic!("unexpected read"));
+        let hits = index.search_with(0..3, &window, LIMIT, |_| panic!("unexpected read"));
         assert_eq!(hits[0].excerpt, "頁面 Window");
         assert_eq!(hits[1].count, 2);
         let mut limited = Index::default();
         for _ in 0..2 {
-            let uncached = limited.search_with(0..3, "window", 1, read);
+            let uncached = limited.search_with(0..3, &window, 1, read);
             assert_eq!(uncached.len(), hits.len());
             assert_eq!(uncached[1].page, 2);
             assert_eq!(limited.bytes, 0);

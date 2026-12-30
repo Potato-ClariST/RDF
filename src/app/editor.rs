@@ -128,6 +128,19 @@ impl Reader {
                 (PageTool::Comment, "文字註解"),
             ],
         );
+        if ui
+            .add_enabled(
+                !self.busy && self.access().edit,
+                control(ui, 1, "填寫與簽名", self.tool == PageTool::Mark),
+            )
+            .clicked()
+        {
+            self.open_marks(ui.ctx());
+        }
+        if self.tool == PageTool::Mark {
+            self.mark_controls(ui, colors);
+            return;
+        }
         if self.tool == PageTool::Object {
             ui.add_space(3.0);
             self.object_panel(ui, colors);
@@ -223,6 +236,8 @@ impl Reader {
             PageTool::Object | PageTool::Crop | PageTool::Redact | PageTool::Field => return,
             PageTool::Text | PageTool::Comment => "在頁面上點一下，再輸入文字。",
             PageTool::Image => "點擊放置位置，再選擇圖片或簽名圖檔。",
+            PageTool::Mark => return,
+            PageTool::Snapshot => "拖曳框選快照，放開即複製。按 Esc 取消。",
             PageTool::Shape(_) => "在頁面拖曳以繪製圖形。按 Esc 取消。",
             PageTool::Ink => "拖曳以手寫或簽名。按 Esc 結束。",
             PageTool::Markup(_) => "拖曳選取文字可連續標記。按 Esc 結束。",
@@ -239,6 +254,26 @@ impl Reader {
         if ui.available_height() < 285.0 {
             ui.spacing_mut().item_spacing.y = 3.0;
         }
+        let [arrange, merge, split] =
+            ["重排", "合併", "分割"].map(|name| control(ui, 3, name, false));
+        ui.horizontal(|ui| {
+            for (choice, mode) in [
+                (arrange, organizer::Mode::Reorder),
+                (merge, organizer::Mode::Merge),
+                (split, organizer::Mode::Split),
+            ] {
+                let enabled = self.can_organize()
+                    && (mode == organizer::Mode::Reorder
+                        || pdf::organizer_io::permitted(self.access()));
+                if ui
+                    .add_enabled(enabled, choice)
+                    .on_disabled_hover_text("文件正忙，或權限不允許這項操作")
+                    .clicked()
+                {
+                    self.open_organizer(mode);
+                }
+            }
+        });
         ui.label(
             RichText::new(format!("第 {} 頁 / 共 {} 頁", self.page + 1, self.count())).strong(),
         );
@@ -287,10 +322,10 @@ impl Reader {
         });
         ui.add_space(2.0);
         ui.label(RichText::new("匯出與移除").strong());
-        let [extract, split, png, remove] = ["擷取頁面", "分割 PDF", "匯出 PNG", "刪除本頁"]
+        let [extract, split, png, remove] = ["擷取頁面", "快速分兩份", "匯出 PNG", "刪除本頁"]
             .map(|name| control(ui, 2, name, false));
         ui.horizontal(|ui| {
-            let allowed = !self.busy && !self.access().protected;
+            let allowed = !self.busy && pdf::organizer_io::permitted(self.access());
             if ui
                 .add_enabled(allowed, extract)
                 .on_hover_text("擷取指定範圍的頁面")

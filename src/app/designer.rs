@@ -6,6 +6,7 @@ use crate::form_design::{Change, Kind, Selection as FieldSelection, Spec};
 pub(super) struct Designer {
     kind: Kind,
     pub draft: Option<Draft>,
+    pub(super) advanced: Option<Box<form_rules::Dialog>>,
     drag: Option<Drag>,
 }
 
@@ -244,6 +245,7 @@ impl Reader {
     }
 
     pub(super) fn form_panel(&mut self, ui: &mut Ui, colors: Palette) {
+        self.form_rules_button(ui, false);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(

@@ -1,5 +1,5 @@
-//! Reflow consecutive, left-aligned PDF text objects as one edit. Keep the
-//! first object's graphics state, font resource and position in the stream.
+//! Reflow adjacent PDF text runs with a shared style and alignment.
+//! Keep the original graphics state and position in the content stream.
 use super::*;
 use crate::page_text::TextRun;
 use eframe::egui::{Rect, vec2};
@@ -9,12 +9,37 @@ use unicode_segmentation::UnicodeSegmentation;
 const MAX_LINES: usize = 128;
 const FALLBACK: &str = "原字型無法排印這段文字，請選擇「改用本機字型」";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Alignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl Alignment {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Left, "靠左"),
+        (Self::Center, "置中"),
+        (Self::Right, "靠右"),
+    ];
+
+    fn offset(self) -> f32 {
+        match self {
+            Self::Left => 0.,
+            Self::Center => 0.5,
+            Self::Right => 1.,
+        }
+    }
+}
+
 pub struct Line {
     matrix: PdfMatrix,
     pub size: f32,
     pub font: String,
     color: [u8; 4],
     extent: f32,
+    center: f32,
 }
 
 impl Line {
@@ -50,6 +75,11 @@ impl Line {
         Some(Self {
             matrix,
             size,
+            center: vec2(
+                (bounds.left().value + bounds.right().value) * 0.5,
+                (bounds.bottom().value + bounds.top().value) * 0.5,
+            )
+            .dot(axis.normalized()),
             font: text.font().name(),
             extent,
             color: [color.red(), color.green(), color.blue(), color.alpha()],
@@ -74,7 +104,22 @@ impl Line {
         self.size * self.matrix.c().hypot(self.matrix.d())
     }
 
-    fn next_leading(&self, next: &Self) -> Option<f32> {
+    fn axis(&self) -> eframe::egui::Vec2 {
+        vec2(self.matrix.a(), self.matrix.b()).normalized()
+    }
+
+    // Use the baseline for ordinary left alignment. The other modes use
+    // the actual glyph edges so punctuation and font bearings are included.
+    fn anchor(&self, alignment: Alignment) -> f32 {
+        let origin = vec2(self.matrix.e(), self.matrix.f()).dot(self.axis());
+        match alignment {
+            Alignment::Left => origin,
+            Alignment::Center => self.center,
+            Alignment::Right => self.center + self.extent * 0.5,
+        }
+    }
+
+    fn next_leading(&self, next: &Self, alignment: Alignment) -> Option<f32> {
         let (a, b) = (&self.matrix, &next.matrix);
         let advance = vec2(a.a(), a.b()) * self.size;
         let down = -vec2(a.c(), a.d()) * self.size;
@@ -85,7 +130,8 @@ impl Line {
             && (advance - vec2(b.a(), b.b()) * next.size).length() < 0.05
             && (down + vec2(b.c(), b.d()) * next.size).length() < 0.05
             && (1.0..=2.2).contains(&leading)
-            && offset.dot(advance.normalized()).abs() <= self.height().mul_add(0.12, 0.25))
+            && (next.anchor(alignment) - self.anchor(alignment)).abs()
+                <= self.height().mul_add(0.12, 0.25))
         .then_some(leading)
     }
 
@@ -110,32 +156,48 @@ pub struct Group {
     pub leading: f32,
     pub font: String,
     pub height: f32,
+    pub alignment: Alignment,
 }
 
 impl Group {
     pub fn at(runs: &[TextRun], object: usize) -> Option<Self> {
         let index = runs.iter().position(|r| r.object == object)?;
         let line = runs[index].layout.as_ref()?;
-        let step = |i: usize| {
-            let first = runs.get(i)?;
-            let second = runs.get(i + 1)?;
-            if first.object + 1 != second.object {
-                return None;
+        let span = |alignment| {
+            let step = |i: usize| {
+                let first = runs.get(i)?;
+                let second = runs.get(i + 1)?;
+                if first.object.checked_add(1)? != second.object {
+                    return None;
+                }
+                first
+                    .layout
+                    .as_ref()?
+                    .next_leading(second.layout.as_ref()?, alignment)
+            };
+            let leading = step(index)
+                .or_else(|| index.checked_sub(1).and_then(step))
+                .unwrap_or(1.35);
+            let compatible = |i| step(i).is_some_and(|v| (v - leading).abs() < 0.1);
+            let mut start = index;
+            let mut end = index + 1;
+            while start > 0 && end - start < MAX_LINES && compatible(start - 1) {
+                start -= 1;
             }
-            first.layout.as_ref()?.next_leading(second.layout.as_ref()?)
+            while end - start < MAX_LINES && compatible(end - 1) {
+                end += 1;
+            }
+            (start, end, leading, alignment)
         };
-        let leading = step(index)
-            .or_else(|| index.checked_sub(1).and_then(step))
-            .unwrap_or(1.35);
-        let compatible = |i| step(i).is_some_and(|v| (v - leading).abs() < 0.1);
-        let mut start = index;
-        let mut end = index + 1;
-        while start > 0 && end - start < MAX_LINES && compatible(start - 1) {
-            start -= 1;
+        // Prefer the original baseline behaviour for single lines and ties.
+        let mut best = span(Alignment::Left);
+        for alignment in [Alignment::Center, Alignment::Right] {
+            let candidate = span(alignment);
+            if candidate.1 - candidate.0 > best.1 - best.0 {
+                best = candidate;
+            }
         }
-        while end - start < MAX_LINES && compatible(end - 1) {
-            end += 1;
-        }
+        let (start, end, leading, alignment) = best;
         let mut width = line.height() * 3.;
         let mut originals = Vec::new();
         for run in &runs[start..end] {
@@ -148,6 +210,7 @@ impl Group {
             leading,
             width: (width + 2.).ceil().clamp(12., 14400.),
             font: line.font.clone(),
+            alignment,
             height: line.height(),
         })
     }
@@ -161,6 +224,8 @@ pub struct Change {
     pub width: f32,
     pub leading: f32,
     pub local_font: bool,
+    pub source: Alignment,
+    pub alignment: Alignment,
 }
 
 pub struct Layout {
@@ -303,7 +368,7 @@ impl Change {
             let line = Line::read(&item).context("此文字使用特殊排版，請逐行修改")?;
             if let Some(previous) = lines.last() {
                 ensure!(
-                    previous.next_leading(&line).is_some(),
+                    previous.next_leading(&line, self.source).is_some(),
                     "字型或位置不一致，請逐行修改"
                 );
             }
@@ -312,7 +377,7 @@ impl Change {
         Ok(lines.remove(0))
     }
 
-    pub fn apply(&self, pdf: &mut PdfDocument<'_>, index: i32) -> Result<Layout> {
+    pub fn apply(&self, engine: &Pdfium, pdf: &mut PdfDocument<'_>, index: i32) -> Result<Layout> {
         let line = self.validate(&pdf.pages().get(index)?)?;
         let bold = line.font.to_ascii_lowercase().contains("bold");
         let width = self.width / line.advance_scale();
@@ -386,9 +451,81 @@ impl Change {
             }
         })?;
         Ok(Layout {
-            bytes,
+            bytes: self.align(engine, index, &line, &rows, bytes)?,
             lines: rows.join("\n"),
         })
+    }
+
+    // Preserve the source anchor even after closing and reopening a centred
+    // or right-aligned paragraph. The first line fixes the column's origin.
+    fn delta(&self, original: &Line, row: &Line, index: usize) -> eframe::egui::Vec2 {
+        let baseline = original.position(index, self.leading);
+        let origin = vec2(baseline.e(), baseline.f());
+        let shift = original.anchor(self.source) - original.anchor(Alignment::Left)
+            + (self.alignment.offset() - self.source.offset()) * self.width;
+        let ink = row.anchor(self.alignment) - row.anchor(Alignment::Left);
+        origin + original.axis() * (shift - ink) - vec2(row.matrix.e(), row.matrix.f())
+    }
+
+    fn align(
+        &self,
+        engine: &Pdfium,
+        index: i32,
+        line: &Line,
+        rows: &[String],
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        if self.source == Alignment::Left && self.alignment == Alignment::Left {
+            return Ok(bytes);
+        }
+        // Shape the final encoded font before taking measurements. An estimate
+        // based on character counts shifts CJK punctuation and proportional text.
+        let working = engine.load_pdf_from_byte_slice(&bytes, None)?;
+        {
+            let mut page = working.pages().get(index)?;
+            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+            for (offset, (i, _)) in rows
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_empty())
+                .enumerate()
+            {
+                let mut item = page.objects().get(self.start + offset)?;
+                let current = Line::read(&item).context("無法測量新行的實際字寬")?;
+                let delta = self.delta(line, &current, i);
+                let m = current.matrix;
+                ensure!(delta.is_finite(), "段落位置無效");
+                let run = item.as_text_object_mut().context("請重新選取段落")?;
+                run.reset_matrix(PdfMatrix::new(
+                    m.a(),
+                    m.b(),
+                    m.c(),
+                    m.d(),
+                    m.e() + delta.x,
+                    m.f() + delta.y,
+                ))?;
+            }
+            page.regenerate_content()?;
+        }
+        Ok(working.save_to_bytes()?)
+    }
+
+    // Include the whole chosen column, including the empty space to
+    // either side of a short line. A tight crop hides alignment changes.
+    pub fn preview_span(&self, item: &PdfPageObject<'_>) -> Result<PdfRect> {
+        let line = Line::read(item).context("無法取得排版寬度")?;
+        let origin = vec2(line.matrix.e(), line.matrix.f());
+        let offset = line.anchor(self.alignment)
+            - line.anchor(Alignment::Left)
+            - self.width * self.alignment.offset();
+        let first = origin + line.axis() * offset;
+        let last = first + line.axis() * self.width;
+        Ok(PdfRect::new(
+            PdfPoints::new(first.y.min(last.y)),
+            PdfPoints::new(first.x.min(last.x)),
+            PdfPoints::new(first.y.max(last.y)),
+            PdfPoints::new(first.x.max(last.x)),
+        ))
     }
 
     pub fn verify(&self, before: &PdfPage<'_>, after: &PdfPage<'_>, rows: &str) -> Result<()> {
@@ -405,10 +542,9 @@ impl Change {
         {
             let object = after.objects().get(self.start + actual)?;
             let new = Line::read(&object).context("無法讀取新段落")?;
-            let expected = original.position(i, self.leading);
+            let delta = self.delta(&original, &new, i);
             ensure!(
-                (new.matrix.e() - expected.e()).abs() < 0.05
-                    && (new.matrix.f() - expected.f()).abs() < 0.05
+                delta.length() < 0.08
                     && new.color == original.color
                     && (new.height() - original.height()).abs() < 0.05
                     && (self.local_font || new.font == original.font),

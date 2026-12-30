@@ -13,18 +13,42 @@ try {
     if ($Tag -ne $expectedTag) {
         throw "Release tag $Tag does not match package version $expectedTag"
     }
+    $name = "RDF-$Tag-windows-x64"
+    foreach ($entry in $name, "$name.zip", "$name.zip.sha256") {
+        if (Test-Path -LiteralPath (Join-Path $OutputDirectory $entry)) {
+            throw "Destination already exists. Choose a fresh -OutputDirectory for $entry"
+        }
+    }
     $runtime = if ($env:RDF_PDFIUM_DIR) { $env:RDF_PDFIUM_DIR } else { '.rdf-runtime' }
     python scripts/check_toolchain.py
     if ($LASTEXITCODE -ne 0) { throw 'Check the Rust toolchain pin' }
     $sysroot = rustc --print sysroot
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate Rust' }
-    cargo build --release --locked --target x86_64-pc-windows-msvc
-    if ($LASTEXITCODE -ne 0) { throw "RDF build failed ($LASTEXITCODE)" }
-    $name = "RDF-$Tag-windows-x64"
-    $package = Join-Path $OutputDirectory $name
-    New-Item -ItemType Directory -Force -Path $package | Out-Null
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+    $releaseDir = Join-Path $targetDir 'x86_64-pc-windows-msvc/release'
+    # Require Cargo to build both programs even when a previous ZIP or helper exists.
+    # Panic locations in both programs can otherwise include a local account or
+    # checkout path. Encoded flags keep paths with spaces as single arguments.
+    $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $separator = [char]31
+        $flags = if ($null -ne $previousFlags) { $previousFlags } else { $env:RUSTFLAGS -split '\s+' }
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+        $remaps = @(
+            "--remap-path-prefix=$HOME=/home/builder"
+            "--remap-path-prefix=$([IO.Path]::GetFullPath($cargoHome, $repo))=/cargo"
+            "--remap-path-prefix=$repo=/rdf"
+            "--remap-path-prefix=$([IO.Path]::GetFullPath($targetDir, $repo))=/target"
+        )
+        $env:CARGO_ENCODED_RUSTFLAGS = (@($flags | Where-Object { $_ }) + $remaps) -join $separator
+        cargo build --release --locked --target x86_64-pc-windows-msvc --target-dir $targetDir --bin rdf --bin rdf-guard
+        if ($LASTEXITCODE -ne 0) { throw "RDF build failed ($LASTEXITCODE)" }
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
+    }
     $files = [ordered]@{
-        'RDF.exe' = 'target/x86_64-pc-windows-msvc/release/rdf.exe'
+        'RDF.exe' = Join-Path $releaseDir 'rdf.exe'
+        'rdf-guard.exe' = Join-Path $releaseDir 'rdf-guard.exe'
         'pdfium.dll' = Join-Path $runtime 'pdfium.dll'
         'LICENSE' = 'LICENSE'
         'PDFium-LICENSE.txt' = 'PDFium-LICENSE.txt'
@@ -35,17 +59,20 @@ try {
         'README.md' = 'README.md'
     }
     foreach ($file in $files.Keys) {
-        Copy-Item -LiteralPath $files[$file] -Destination (Join-Path $package $file)
+        if (!(Test-Path -LiteralPath $files[$file] -PathType Leaf)) {
+            throw "Missing Windows distribution file $file"
+        }
     }
-    # Use Explorer-compatible Deflate. Only include the known files,
-    # even if a local output folder already contains other files.
-    $zip = Join-Path (Resolve-Path -LiteralPath $OutputDirectory).Path "$name.zip"
-    $stream = [System.IO.File]::Open($zip, [System.IO.FileMode]::Create)
+    # Verify the ZIP in temporary storage before publishing to the empty destination.
+    $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
+    $package = Join-Path $output $name
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $output ([IO.Path]::GetRandomFileName()))).FullName
+    $zip = Join-Path $stage "$name.zip"
     try {
-        $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)
+        $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
         try {
             foreach ($file in $files.Keys) {
-                $source = (Resolve-Path -LiteralPath (Join-Path $package $file)).Path
+                $source = (Resolve-Path -LiteralPath $files[$file]).Path
                 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                     $archive, $source, "$name/$file", [System.IO.Compression.CompressionLevel]::SmallestSize
                 ) | Out-Null
@@ -53,13 +80,33 @@ try {
         } finally {
             $archive.Dispose()
         }
+        python scripts/check_licenses.py --zip $zip
+        if ($LASTEXITCODE -ne 0) { throw 'Package license verification failed' }
+        $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $name.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+
+        # The local portable folder gets precisely the bytes that passed verification.
+        New-Item -ItemType Directory -Path $package | Out-Null
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            foreach ($file in $files.Keys) {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile(
+                    $archive.GetEntry("$name/$file"), (Join-Path $package $file), $false
+                )
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        [IO.File]::Move($zip, (Join-Path $output "$name.zip"))
+        [IO.File]::Move("$zip.sha256", (Join-Path $output "$name.zip.sha256"))
     } finally {
-        $stream.Dispose()
+        foreach ($temporary in $zip, "$zip.sha256") {
+            if (Test-Path -LiteralPath $temporary -PathType Leaf) {
+                Remove-Item -LiteralPath $temporary
+            }
+        }
+        [IO.Directory]::Delete($stage)
     }
-    python scripts/check_licenses.py --zip $zip
-    if ($LASTEXITCODE -ne 0) { throw 'Package license verification failed' }
-    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $name.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
 } finally {
     Pop-Location
 }

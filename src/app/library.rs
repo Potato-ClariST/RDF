@@ -7,9 +7,69 @@ const LIMIT: usize = 12;
 const DEBOUNCE: Duration = Duration::from_millis(900);
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(from = "StoredEntry", into = "StoredEntry")]
 struct Entry {
     path: PathBuf,
     place: Option<Place>,
+}
+
+// Alpha.15 ignores extra fields but rejects the entire list on a new
+// fit variant. Give it a fit-page view and store the fixed scale beside it.
+#[derive(Serialize, Deserialize)]
+struct StoredEntry {
+    path: PathBuf,
+    place: Option<Place>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_fixed_zoom"
+    )]
+    fixed_zoom: Option<f32>,
+}
+
+// A malformed optional scale must not invalidate unrelated entries or the
+// user's decision to disable reading history.
+fn read_fixed_zoom<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<f32>, D::Error> {
+    let value = <&ron::value::RawValue>::deserialize(input)?;
+    Ok(value.into_rust().unwrap_or_default())
+}
+
+impl From<Entry> for StoredEntry {
+    fn from(Entry { path, mut place }: Entry) -> Self {
+        let mut fixed_zoom = None;
+        if let Some(view) = &mut place
+            && view.fit == Fit::Percent
+        {
+            fixed_zoom = Some(view.zoom);
+            view.fit = Fit::Page;
+            view.zoom = 1.;
+        }
+        Self {
+            path,
+            place,
+            fixed_zoom,
+        }
+    }
+}
+
+impl From<StoredEntry> for Entry {
+    fn from(saved: StoredEntry) -> Self {
+        let mut place = saved.place;
+        if let (Some(view), Some(zoom)) = (place, saved.fixed_zoom) {
+            let fixed = Place {
+                fit: Fit::Percent,
+                zoom,
+                ..view
+            };
+            if fixed.valid() {
+                place = Some(fixed);
+            }
+        }
+        Self {
+            path: saved.path,
+            place,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -475,11 +535,139 @@ mod tests {
         Place {
             page,
             continuous: false,
+            facing: Facing::default(),
             fit: Fit::Width,
             zoom: 1.,
             x: 0.5,
             y: 0.32,
         }
+    }
+
+    #[test]
+    fn percentage_zoom_keeps_recent_files_readable_in_alpha15() -> anyhow::Result<()> {
+        // The old reader discards its whole list on an unknown fit variant.
+        #[derive(Deserialize)]
+        enum OldFit {
+            Page,
+            Width,
+            Manual,
+        }
+        #[derive(Deserialize)]
+        struct OldPlace {
+            page: i32,
+            fit: OldFit,
+            zoom: f32,
+        }
+        #[derive(Deserialize)]
+        struct OldEntry {
+            path: PathBuf,
+            place: Option<OldPlace>,
+        }
+        #[derive(Deserialize)]
+        struct OldList {
+            files: Vec<OldEntry>,
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recent.ron");
+        let file = dir.path().join("百分比.pdf");
+        let mut library = Library::load(Some(dir.path()));
+        library.opened(&dir.path().join("other.pdf"));
+        library.opened(&file);
+        let saved = Place {
+            fit: Fit::Percent,
+            facing: Facing {
+                enabled: true,
+                cover: true,
+            },
+            zoom: 1.375,
+            ..place(3)
+        };
+        library.position(&file, saved);
+        library.flush();
+
+        let legacy: OldList = ron::from_str(&fs::read_to_string(path)?)?;
+        assert_eq!(legacy.files.len(), 2);
+        assert_eq!(legacy.files[0].path, file);
+        let old = legacy.files[0].place.as_ref().unwrap();
+        assert_eq!(old.page, 3);
+        assert!(matches!(old.fit, OldFit::Page));
+        assert_eq!(old.zoom, 1.);
+        assert_eq!(Library::load(Some(dir.path())).opened(&file), Some(saved));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_and_fixed_views_survive_writes_from_other_windows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recent.ron");
+        let original = dir.path().join("relative.pdf");
+        let current = dir.path().join("fixed.pdf");
+        let load = || Library::load(Some(dir.path()));
+        let file = ron::to_string(&original)?;
+        for (fit, zoom) in [(Fit::Manual, 1.85), (Fit::Width, 1.), (Fit::Page, 1.)] {
+            fs::write(
+                &path,
+                format!(
+                    "(disabled:false,files:[(path:{file},place:Some((page:2,continuous:false,fit:{fit:?},zoom:{zoom:?},x:0.5,y:0.32)))])"
+                ),
+            )?;
+            let old = Place {
+                fit,
+                zoom,
+                ..place(2)
+            };
+            let mut first = load();
+            assert_eq!(first.opened(&original), Some(old));
+            let mut second = load();
+            second.opened(&current);
+            let fixed = Place {
+                fit: Fit::Percent,
+                zoom: 0.1,
+                continuous: true,
+                ..place(9)
+            };
+            second.position(&current, fixed);
+            second.flush();
+            first.flush();
+            let mut next = load();
+            assert_eq!(next.opened(&current), Some(fixed));
+            assert_eq!(next.opened(&original), Some(old));
+            next.change(Change::Clear { disable: true });
+            next.flush();
+            second.position(&current, Place { zoom: 8., ..fixed });
+            second.opened(&original);
+            second.flush();
+            assert!(load().list.disabled && load().list.files.is_empty());
+            assert!(!fs::read_to_string(&path)?.contains(".pdf"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_fixed_zoom_falls_back_without_dropping_the_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recent.ron");
+        let file = dir.path().join("bad-zoom.pdf");
+        let quoted = ron::to_string(&file)?;
+        for value in ["0.0", "8.1", "NaN", "inf", r#""bad""#] {
+            fs::write(
+                &path,
+                format!(
+                    "(disabled:false,files:[(path:{quoted},place:Some((page:3,continuous:false,fit:Page,zoom:1.0,x:0.5,y:0.32)),fixed_zoom:Some({value}))])"
+                ),
+            )?;
+            let mut library = Library::load(Some(dir.path()));
+            assert_eq!(
+                library.opened(&file),
+                Some(Place {
+                    fit: Fit::Page,
+                    ..place(3)
+                }),
+                "{value}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

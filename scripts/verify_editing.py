@@ -10,7 +10,8 @@ from pathlib import Path
 import subprocess
 
 from PIL import Image, ImageChops
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
+from tempfile import TemporaryDirectory
 
 
 def render(path, number=2):
@@ -61,6 +62,59 @@ def check_paragraphs(folder, chinese):
                 assert 0.22 * image.height < y < bottom < 0.58 * image.height
             image.save(folder / (stem + "-check.png"))
             print(f"{stem} passed")
+
+
+def check_alignment(folder, chinese):
+    """Measure actual ink in Poppler, independently of PDFium's bounds."""
+    original = PdfReader(folder / "Harbour.pdf")
+    for turn in range(4):
+        # Compare with an unedited page rendered at the same rotation so
+        # pixel rounding on the non-integer A4 sheet cancels out.
+        original_page = PdfReader(folder / "Harbour.pdf").pages[1]
+        writer = PdfWriter()
+        writer.add_page(original_page.rotate(90 * turn))
+        with TemporaryDirectory(dir=folder) as tmp:
+            ref = Path(tmp) / "reference.pdf"
+            writer.write(ref)
+            reference = render(ref, 1).rotate(90 * turn, expand=True)
+
+        for mode in ("Center", "Right"):
+            for local in ("false", "true"):
+                stem = f"{mode}-{local}-{turn}"
+                path = folder / (stem + ".pdf")
+                result = PdfReader(path)
+                assert len(result.pages) == len(original.pages) == 4
+                assert result.pages[1].rotation == turn * 90
+                for i in (0, 2, 3):
+                    assert original.pages[i].extract_text() == result.pages[i].extract_text()
+                expected = ("晨早潮汐記錄。小組" if chinese and local == "true"
+                            else "The morning tide. Short note")
+                expected = ("RDF / FIELD NOTES 01 Harbour survey " + expected
+                            + " The next checkpoint. EAST PIER Next review "
+                              "The final chart will be available on Friday.")
+                actual = result.pages[1].extract_text()
+                assert "".join(actual.split()) == "".join(expected.split()), (stem, actual)
+                image = render(path).rotate(90 * turn, expand=True)
+                assert image.size == reference.size
+                x1, y1, x2, y2 = ImageChops.difference(reference, image).getbbox()
+                assert 0.10 * image.width <= x1 < x2 < 0.55 * image.width, (stem, x1, x2)
+                assert 0.24 * image.height <= y1 < y2 < 0.33 * image.height, (stem, y1, y2)
+                scale = 120 / 72
+                anchors = []
+                for row in range(3):
+                    baseline = 0.265 * image.height + 14 * 1.45 * row * scale
+                    box = (0, round(baseline - 15 * scale), round(0.6 * image.width),
+                           round(baseline + 4 * scale))
+                    ink = image.crop(box).convert("L").point(lambda x: 255 if x < 200 else 0)
+                    left, _, right, _ = ink.getbbox()
+                    anchor = (left + right) / 2 if mode == "Center" else right
+                    anchors.append(anchor / scale)
+                target = 0.11 * image.width / scale + (116.5 if mode == "Center" else 233)
+                error = max(abs(x - target) for x in anchors)
+                assert error <= 1.25, (stem, anchors, target)
+                assert max(anchors) - min(anchors) <= 1.25, (stem, anchors)
+                image.save(folder / (stem + "-check.png"))
+                print(f"{stem} alignment within {error:.2f} pt")
 
 
 def check_forms(folder, chinese):
@@ -140,5 +194,6 @@ if __name__ == "__main__":
         parser.error("Python assertions must be enabled")
     has_chinese = Path("C:/Windows/Fonts/msjh.ttc").is_file()
     check_paragraphs(args.folder, has_chinese)
+    check_alignment(args.folder, has_chinese)
     check_forms(args.folder, has_chinese)
     print("Saved editing samples passed independent checks.")

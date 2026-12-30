@@ -81,6 +81,94 @@ pub fn edit(bytes: &[u8], page: i32, edit: BookmarkEdit) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+/// Rebuild outline links after selecting pages. Promote children whose
+/// parent pointed outside the selection, and prune empty section headings.
+pub(crate) fn filter_outline(
+    pdf: &mut Document,
+    keep: impl Fn(&Document, &mut Dictionary) -> bool,
+) -> Result<Option<ObjectId>> {
+    if !pdf.catalog()?.has(b"Outlines") {
+        return Ok(None);
+    }
+    let root = root(pdf)?;
+    let mut tree = OutlineTree::read(pdf, root)?;
+    let mut work = vec![(root, root)];
+    let mut order = vec![root];
+    while let Some((id, parent)) = work.pop() {
+        let children = std::mem::take(tree.children.get_mut(&id).unwrap());
+        let target = if id == root {
+            root
+        } else {
+            let mut node = pdf.get_dictionary(id)?.clone();
+            node.remove(b"SE");
+            if keep(pdf, &mut node) {
+                pdf.set_object(id, node);
+                tree.children.get_mut(&parent).unwrap().push(id);
+                order.push(id);
+                id
+            } else {
+                parent
+            }
+        };
+        work.extend(children.into_iter().rev().map(|child| (child, target)));
+    }
+    let mut empty = HashSet::new();
+    for parent in order.into_iter().rev() {
+        let children = tree.children.get_mut(&parent).unwrap();
+        children.retain(|id| !empty.contains(id));
+        let node = pdf.get_dictionary(parent)?;
+        if children.is_empty() && !node.has(b"Dest") && !node.has(b"A") {
+            empty.insert(parent);
+        }
+    }
+    if empty.contains(&root) {
+        return Ok(None);
+    }
+    pdf.set_object(root, dictionary! {"Type" => "Outlines"});
+    tree.write(pdf, root)?;
+    Ok(Some(root))
+}
+
+/// Join disjoint source trees in input order without flattening their
+/// children or losing the expanded/collapsed state of a section.
+pub(crate) fn combine_outlines(pdf: &mut Document, roots: &[ObjectId]) -> Result<Option<ObjectId>> {
+    let Some((&first, rest)) = roots.split_first() else {
+        return Ok(None);
+    };
+    let mut combined = OutlineTree::read(pdf, first)?;
+    for &root in rest {
+        let mut next = OutlineTree::read(pdf, root)?;
+        combined
+            .children
+            .get_mut(&first)
+            .unwrap()
+            .extend(next.children.remove(&root).unwrap());
+        combined.children.extend(next.children);
+        combined.closed.extend(next.closed);
+    }
+    combined.write(pdf, first)?;
+    Ok(Some(first))
+}
+
+/// Assign one local, direct destination per page of a newly generated document.
+pub(crate) fn index_pages(pdf: &mut Document, titles: &[&str]) -> Result<()> {
+    let pages = pdf.get_pages();
+    ensure!(
+        !titles.is_empty() && titles.len() == pages.len() && !pdf.catalog()?.has(b"Outlines"),
+        "無法建立報告目錄"
+    );
+    let root = root(pdf)?;
+    let mut tree = OutlineTree::read(pdf, root)?;
+    for (page, title) in pages.into_values().zip(titles) {
+        let dest = vec![Object::Reference(page), Object::Name(b"Fit".to_vec())];
+        let title = validate_title(title)?;
+        let node = pdf.add_object(dictionary! { "Title" => text_string(title), "Dest" => dest });
+        tree.children.entry(root).or_default().push(node);
+        tree.children.insert(node, Vec::new());
+    }
+    tree.write(pdf, root)
+}
+
 fn validate_title(title: &str) -> Result<&str> {
     let title = title.trim();
     ensure!(

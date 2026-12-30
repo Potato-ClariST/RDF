@@ -1,5 +1,13 @@
 # Windows verification
 
+## RDF v0.1.0
+
+The [21-phase verification guide](task_plan.md) links to each workflow, synthetic documents, Windows screenshots and limitations. The [release notes](RELEASE_NOTES.md) describe the main changes since the previous preview.
+
+The Windows x64 build passed 337 tests in each of the debug and optimized profiles. Three benchmarks and an isolated AppContainer smoke test ran separately. [Package OCR](docs/editing.md#recognize-a-scan) preserved all ten pages visually. Independent checks covered 30 OCR pages, 26 saved underlines, 1,600 split files, 19 redaction regions, 18 signed revisions and form values changed in an external reader. [Measurements](docs/performance.md) separate the initial search from later searches and in-memory processing from disk output.
+
+Rust 1.101.0 was used for both runtime executables. The [license check](scripts/check_licenses.py) reviewed 203 Windows packages and 140 distinct notices. The 10 files inside the portable ZIP matched the extracted application, PDFium, notices and documentation. The package scripts reject local compiler paths and binaries that differ from the reviewed build.
+
 ## Alpha.15
 
 The [Windows walkthrough](docs/reading-recovery.md) contains 88 screenshots of normal and compact layouts, both themes, recovery and failure cases. The [earlier walkthrough](docs/visual-validation.md) covers text, forms, OCR and other editing features.

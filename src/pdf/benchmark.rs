@@ -138,3 +138,38 @@ fn measure_document_workflow() -> Result<()> {
     }
     Ok(())
 }
+
+/// Compare a batch of independent single-page files against extracting the
+/// same pages one at a time. Use the synthetic Atlas.pdf made by
+/// scripts/verify_organizer.py --prepare-stress. No file writes are timed.
+#[test]
+#[ignore = "requires RDF_BENCH_SPLIT and an optimized build"]
+fn measure_split_workflow() -> Result<()> {
+    let path = std::env::var_os("RDF_BENCH_SPLIT").context("set RDF_BENCH_SPLIT")?;
+    let bytes = std::fs::read(path)?;
+    let count = lopdf::Document::load_mem(&bytes)?.page_iter().count();
+    ensure!(count == 1600, "expected the 1,600-page synthetic benchmark");
+    let mut times = Vec::new();
+    let mut batch = Vec::with_capacity(count);
+    for _ in 0..3 {
+        batch.clear();
+        let start = Instant::now();
+        let parsed = parts::Split::new(&bytes)?;
+        for i in 0..count {
+            batch.push(black_box(parsed.extract(i..i + 1)?));
+        }
+        times.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    times.sort_by(f64::total_cmp);
+    let start = Instant::now();
+    for (n, item) in batch.iter().enumerate() {
+        let single = parts::extract(&bytes, n as i32, n as i32)?;
+        ensure!(*item == single, "document differed on page {}", n + 1);
+    }
+    let separate = start.elapsed().as_secs_f64() * 1000.;
+    let total = batch.iter().map(Vec::len).sum::<usize>();
+    println!(
+        "RDF_SPLIT {count} outputs, {total} bytes, separate {separate:.3} ms, batch {times:.3?} ms"
+    );
+    Ok(())
+}

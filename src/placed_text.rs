@@ -84,7 +84,7 @@ fn local_faces(bold: bool) -> &'static [&'static str] {
 }
 
 // Resources may be inherited or shared with pages that are not being edited.
-fn page_resources(pdf: &Document, mut id: ObjectId) -> Result<Dictionary> {
+pub(crate) fn page_resources(pdf: &Document, mut id: ObjectId) -> Result<Dictionary> {
     for _ in 0..128 {
         let node = pdf.get_dictionary(id)?;
         if node.has(b"Resources") {
@@ -99,6 +99,11 @@ fn page_resources(pdf: &Document, mut id: ObjectId) -> Result<Dictionary> {
 }
 
 impl Font {
+    pub(crate) fn with_resource_name(mut self, name: &'static str) -> Self {
+        self.name = name.into();
+        self
+    }
+
     fn load(pdf: &mut Document, page: ObjectId, text: &str, bold: bool) -> Result<Self> {
         let (mut font, id) = Self::build(pdf, text, bold)?;
         font.name = attach_font(pdf, page, id)?;

@@ -146,6 +146,8 @@ pub(super) fn verify(engine: &Engine) -> Result<()> {
         text: "Your name\nThis line covers the field".into(),
         width: 190.,
         leading: 1.4,
+        alignment: placed_text::paragraph::Alignment::Left,
+        source: placed_text::paragraph::Alignment::Left,
         local_font: false,
     };
     let error = doc.edit(engine, 1, Edit::Paragraph(corr)).unwrap_err();

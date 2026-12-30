@@ -18,6 +18,9 @@ fn measure_search_layout() {
         dirty: false,
         can_undo: false,
         can_redo: false,
+        can_undo_move: false,
+        can_redo_move: false,
+        form_alert: None,
         access: Default::default(),
         outline: Vec::new(),
     });

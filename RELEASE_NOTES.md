@@ -1,3 +1,30 @@
+## RDF v0.1.0
+
+首個正式版，適用於 Windows x64。下載 `RDF-v0.1.0-windows-x64.zip`，完整解壓後執行 `RDF.exe`。請保留同目錄的 `rdf-guard.exe`、`pdfium.dll` 和授權聲明。可用 `Get-FileHash .\RDF-v0.1.0-windows-x64.zip -Algorithm SHA256` 與隨附的 `.sha256` 檔比對。
+
+Windows x64 壓縮檔共 7,951,151 bytes，SHA-256 為 `97b2c4898eee52c325ac63d334beb4380e5df3c6cbb7cce9537e6ab6339bb0b5`。
+
+### 閱讀與比較
+
+- 預設連續捲動，支援觸控板捏合、Ctrl+滾輪、常用百分比和自訂縮放。可選深色紙張或高對比。
+- 按 F7 逐段閱讀，按 ↓ 或 → 可從頁尾接到下一頁。Shift+F7 逐字選取，F8 使用 Windows 本機語音朗讀。
+- 選「檔案 → 比較文件」，在捲軸旁用紅色 − 和綠色 + 檢查本頁與全文差異。可點選、拖曳、按 Esc 取消跳轉，並另存有書籤的報告。
+
+### 編輯與輸出
+
+- 支援段落排版預覽、圖片裁切與替換、批註回覆、跨頁選取和自訂標記顏色。修正快捷鍵後快速輸入可能漏掉首字的問題。
+- 在「整理頁面」拖曳縮圖重排、預覽合併結果或選分割點。可離線轉換 Word、Excel 和 PowerPoint，複雜版面與掃描件的可編輯程度有限。
+- 「進階表單」可確認候選欄位、調整 Tab 次序、設定範圍和同頁計算。外部修改後請回到 RDF 核對結果。
+- Windows 英文及繁體中文 OCR 使用本機已安裝的辨識語言，請對照原圖核對金額和閱讀順序。
+
+### 文件保護
+
+- 從「檔案 → 受限制閱覽…」選取 PDF，可用暫時的 Windows 隔離程序查看頁面影像。
+- 永久遮蔽另存副本時，預設整份轉為圖片，也可保留經核對的文字和簡單圖形。請標記所有敏感位置並在匯出後逐頁確認。
+- 數位簽章報告分開顯示內容、簽署版本、憑證鏈、撤銷證據和時間戳。無法離線證實時會標明未確認。
+
+[操作說明](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/README.md) · [跨頁朗讀](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/accessibility.md) · [差異導覽](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/compare.md) · [OCR](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/editing.md#recognize-a-scan) · [表單](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/forms.md) · [遮蔽](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/redaction.md) · [簽章](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/trust.md) · [受限制閱覽](https://github.com/Potato-ClariST/RDF/blob/v0.1.0/docs/restricted.md)
+
 ## RDF v0.1.0-alpha.15
 
 - 連續捲動時可雙向跨頁拖選，靠近邊緣會自動捲動。按 Ctrl+C 依頁序複製，或直接拖曳螢光筆、底線及刪除線。一次 Ctrl+Z 可復原整次跨頁標記。

@@ -41,29 +41,38 @@ impl Reader {
         self.focus_search = !self.replacement.focus;
     }
 
+    fn replace_input_id(&self) -> Id {
+        Id::new(("replace-with", self.active_tab))
+    }
+
+    pub(super) fn prepare_replacement_focus(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.replacement.focus)
+            && self.replacement.open
+            && self.can_replace()
+        {
+            find::focus_input(ctx, self.replace_input_id(), &self.replacement.value);
+        }
+    }
+
     pub(super) fn replacement_input(&mut self, ui: &mut Ui, focus: bool) -> bool {
         if !self.replacement.open || !self.can_replace() {
             return false;
         }
+        let id = self.replace_input_id();
         let response = ui.add_sized(
             [ui.available_width(), 30.],
             TextEdit::singleline(&mut self.replacement.value)
-                .id_salt("replace-with")
+                .id(id)
                 .hint_text("取代為"),
         );
         if response.changed() {
             self.find.review = false;
+            self.find.pending_preview = false;
         }
-        if std::mem::take(&mut self.replacement.focus) || focus {
-            response.request_focus();
-            if let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id) {
-                use egui::text::{CCursor, CCursorRange};
-                state.cursor.set_char_range(Some(CCursorRange::two(
-                    CCursor::new(0),
-                    CCursor::new(self.replacement.value.chars().count()),
-                )));
-                state.store(ui.ctx(), response.id);
-            }
+        keyboard::named(&response, "取代為", "Ctrl+H");
+        if focus {
+            // Enter in the search box was already handled in this frame.
+            find::focus_input(ui.ctx(), id, &self.replacement.value);
         }
         !focus && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
     }
@@ -73,11 +82,11 @@ impl Reader {
             return None;
         }
         let within = self.current_hit()?;
-        let added = crate::page_text::matches_in(
-            self.replacement.value.chars(),
-            &self.query.trim().to_lowercase(),
-        )
-        .len();
+        let added = self
+            .search_options
+            .term(&self.query)
+            .matches_in(self.replacement.value.chars())
+            .len();
         Some(find::Hit {
             page: self.page,
             within: within + added,
@@ -106,6 +115,7 @@ impl Reader {
         });
         if previous != self.replacement.scope {
             self.find.review = false;
+            self.find.pending_preview = false;
         }
         let ready = !self.busy
             && !self.query.trim().is_empty()
@@ -134,6 +144,7 @@ impl Reader {
             }
             if ui.button("收起").clicked() {
                 self.find.review = false;
+                self.find.pending_preview = false;
                 self.replacement.open = false;
             }
         });
@@ -186,9 +197,11 @@ impl Reader {
             pages,
             within,
             query: self.query.trim().into(),
+            filters: self.search_options,
             replacement: self.replacement.value.clone(),
         };
         if self.request(Request::ReviewReplacements(options, job.clone())) {
+            self.find.pending_preview = true;
             self.tools.job = Some((job, "準備取代預覽", first, last));
         }
     }
@@ -301,6 +314,103 @@ fn summary(ui: &mut Ui, plan: &mut Plan) {
             });
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn typing_in_the_same_frame_as_find_or_replace_keeps_the_entire_input() {
+    for height in [470., 850.] {
+        let (mut reader, _requests) = crate::app::interaction_tests::reader();
+        let ctx = Context::default();
+        appearance::configure(&ctx);
+        let frame = |reader: &mut Reader, shortcut: Option<Key>, value: &str| {
+            let mut events = Vec::new();
+            if let Some(key) = shortcut {
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                });
+            }
+            events.push(Event::Text(value.into()));
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., height))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    reader.shortcuts(ctx);
+                    reader.toolbar(ctx);
+                    reader.sidebar(ctx);
+                },
+            );
+        };
+        frame(&mut reader, Some(Key::F), "M");
+        frame(&mut reader, None, "onday");
+        assert_eq!(reader.query, "Monday");
+        reader.match_count = 7;
+        frame(&mut reader, Some(Key::H), "F");
+        frame(&mut reader, None, "riday");
+        assert_eq!(reader.query, "Monday");
+        assert_eq!(reader.replacement.value, "Friday");
+        frame(&mut reader, Some(Key::F), "合");
+        frame(&mut reader, None, "約");
+        assert_eq!(reader.query, "合約");
+        assert_eq!(reader.replacement.value, "Friday");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tab_moves_between_find_and_replace_before_search_filters() {
+    let (tx, _requests) = std::sync::mpsc::channel();
+    let (_events, rx) = std::sync::mpsc::channel();
+    let mut reader = Reader::with_worker(Launch::default(), ThemePreference::Light, tx, rx);
+    let ctx = Context::default();
+    appearance::configure(&ctx);
+    reader.open_replace();
+    let frame = |reader: &mut Reader, events| {
+        ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| reader.search_panel(ui));
+            },
+        )
+    };
+    let tab = |modifiers| egui::Event::Key {
+        key: Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let first = frame(&mut reader, vec![]);
+    let term = ctx.memory(|m| m.focused()).unwrap();
+    frame(&mut reader, vec![egui::Event::Text("Cat".into())]);
+    frame(&mut reader, vec![tab(Modifiers::NONE)]);
+    frame(&mut reader, vec![egui::Event::Text("Dog".into())]);
+    assert_eq!(reader.query, "Cat");
+    assert_eq!(reader.replacement.value, "Dog");
+    frame(&mut reader, vec![tab(Modifiers::SHIFT)]);
+    frame(&mut reader, vec![]);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(term));
+    let muted = Palette::current(&ctx).muted;
+    assert_eq!(
+        first
+            .shapes
+            .iter()
+            .filter(|s| matches!(
+                &s.shape, Shape::Rect(rect) if rect.stroke.color == muted && rect.stroke.width >= 1.
+            ))
+            .count(),
+        2
+    );
 }
 
 fn change_list(ui: &mut Ui, plan: &mut Plan, colors: Palette, height: f32) {

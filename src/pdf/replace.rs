@@ -1,13 +1,18 @@
 //! Plan replacements against real PDFium glyph ownership. All selected lines
 //! are written to an isolated snapshot, then checked after reopening it.
 use super::*;
-use crate::{job::Job, placed_text::paragraph::Line};
+use crate::{
+    job::Job,
+    page_text::search::{SearchOptions, Term},
+    placed_text::paragraph::Line,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Options {
     pub query: String,
+    pub filters: SearchOptions,
     pub replacement: String,
     // Matching pages in document order, with the counts the user saw.
     pub pages: Vec<(i32, usize)>,
@@ -53,7 +58,7 @@ fn edits(
     value: &str,
     indices: &[usize],
     targets: &BTreeMap<usize, usize>,
-    query: &str,
+    term: &Term,
     replacement: &str,
 ) -> Result<Option<(String, Vec<Span>)>> {
     let bytes: Vec<_> = value
@@ -69,7 +74,7 @@ fn edits(
     let mut position = 0;
     let mut spans = Vec::new();
     let mut next = String::new();
-    for hit in crate::page_text::matches_in(value.chars(), query) {
+    for hit in term.matches_in(value.chars()) {
         let Some(&start) = indices.get(hit.anchor) else {
             continue;
         };
@@ -83,7 +88,7 @@ fn edits(
         if a < position
             || boundaries.binary_search(&a).is_err()
             || boundaries.binary_search(&b).is_err()
-            || value[a..b].to_lowercase() != query
+            || !term.equals(&value[a..b])
             || &value[a..b] == replacement
         {
             continue;
@@ -138,7 +143,7 @@ impl Options {
             changes: Vec::new(),
             skipped: 0,
         };
-        let term = self.query.trim().to_lowercase();
+        let term = self.filters.term(&self.query);
         let mut size = 0;
         for &(index, expected) in &self.pages {
             job.start_page(index)?;
@@ -147,7 +152,7 @@ impl Options {
             let (value, raw): (String, Vec<_>) = characters(&page, &text.chars())
                 .map(|(ch, glyph)| (ch, glyph.index()))
                 .unzip();
-            let found = crate::page_text::matches_in(value.chars(), &term);
+            let found = term.matches_in(value.chars());
             plan.skipped += if self.within.is_some() { 1 } else { expected };
             // Bounded text can omit cropped words or combine characters. A
             // different ordinal could change the wrong occurrence.
@@ -167,7 +172,7 @@ impl Options {
                 };
                 let before = text.for_object(line);
                 if before.contains(['\r', '\n'])
-                    || !before.to_lowercase().contains(&term)
+                    || !term.occurs_in(&before)
                     || Line::read(&item).is_none()
                 {
                     continue;
@@ -346,7 +351,14 @@ fn verify_page(
 fn substitutions_respect_character_boundaries_and_recorded_glyph_owners() -> Result<()> {
     let local = |s: &str, raw: &[usize], a, b, term: &str, repl: &str| {
         Ok::<_, anyhow::Error>(
-            edits(s, raw, &[(a, b)].into(), term, repl)?.map(|(value, spans)| (value, spans.len())),
+            edits(
+                s,
+                raw,
+                &[(a, b)].into(),
+                &SearchOptions::default().term(term),
+                repl,
+            )?
+            .map(|(value, spans)| (value, spans.len())),
         )
     };
     assert_eq!(
@@ -372,7 +384,7 @@ fn substitutions_respect_character_boundaries_and_recorded_glyph_owners() -> Res
         "甲乙甲",
         &[9, 10, 11],
         &[(9, 9), (11, 11)].into(),
-        "甲",
+        &SearchOptions::default().term("甲"),
         "改好",
     )?
     .unwrap();
@@ -383,7 +395,101 @@ fn substitutions_respect_character_boundaries_and_recorded_glyph_owners() -> Res
 }
 
 #[cfg(test)]
+fn verify_filtered_replacements(engine: &Engine) -> Result<()> {
+    let mut pdf = engine.create_new_pdf()?;
+    let font = pdf.fonts_mut().helvetica();
+    let original = ["Cat Cats scatter cat CAT Cat", "Cat walk Catapult cat"];
+    for value in original {
+        let mut page = pdf.pages_mut().create_page_at_end(PdfPagePaperSize::a4())?;
+        page.objects_mut().create_text_object(
+            PdfPoints::new(54.),
+            PdfPoints::new(725.),
+            value,
+            font,
+            PdfPoints::new(16.),
+        )?;
+    }
+    let mut doc = Document::new(pdf, None);
+    if let Some(out) = std::env::var_os("RDF_VERIFY_FIND") {
+        doc.save(&PathBuf::from(out).join("Filters.pdf"))?;
+    }
+    for (match_case, whole_word, counts) in [
+        (false, false, [6, 3]),
+        (true, false, [3, 2]),
+        (false, true, [4, 2]),
+        (true, true, [2, 1]),
+    ] {
+        let filters = SearchOptions {
+            match_case,
+            whole_word,
+        };
+        let mut query = Query {
+            options: filters,
+            ..Query::new("Cat")
+        };
+        let mut pages = Vec::new();
+        for (page, count) in counts.into_iter().enumerate() {
+            let hits = doc
+                .search_index
+                .batch(&doc.pdf, &mut query, std::time::Duration::ZERO);
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].page, hits[0].count), (page as i32, count));
+            let layer = text_layer(&doc.pdf, page as i32)?;
+            let marks = layer.find(&filters.term("Cat"));
+            assert_eq!(marks.len(), count);
+            for mark in marks {
+                assert!(filters.term("Cat").equals(&layer.copied_text(mark)));
+            }
+            pages.push((page as i32, count));
+        }
+        assert!(query.next.is_none());
+        let mut options = Options {
+            query: "Cat".into(),
+            filters,
+            replacement: "Dog".into(),
+            pages,
+            within: None,
+        };
+        let plan = options.plan(&doc, &Job::default())?;
+        assert_eq!((plan.count(), plan.skipped), (counts.into_iter().sum(), 0));
+        if match_case && whole_word {
+            options.pages = vec![(0, 6)];
+            let skipped = options.plan(&doc, &Job::default())?;
+            assert_eq!((skipped.count(), skipped.skipped), (0, 6));
+            for (pages, within, expected) in [
+                (
+                    vec![(0, 2)],
+                    Some(1),
+                    ["Cat Cats scatter cat CAT Dog", original[1]],
+                ),
+                (
+                    vec![(0, 2)],
+                    None,
+                    ["Dog Cats scatter cat CAT Dog", original[1]],
+                ),
+                (
+                    vec![(0, 2), (1, 1)],
+                    None,
+                    ["Dog Cats scatter cat CAT Dog", "Dog walk Catapult cat"],
+                ),
+            ] {
+                options.pages = pages;
+                options.within = within;
+                let changes = options.plan(&doc, &Job::default())?;
+                changes.apply(&mut doc, engine, &Job::default())?;
+                for (page, value) in expected.into_iter().enumerate() {
+                    assert_eq!(visible_text(&doc.pdf.pages().get(page as i32)?)?, value);
+                }
+                doc.restore(engine, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn verify_replacements(engine: &Engine) -> Result<()> {
+    verify_filtered_replacements(engine)?;
     let mut pdf = engine.create_new_pdf()?;
     let font = pdf.fonts_mut().helvetica();
     let strong = pdf.fonts_mut().helvetica_bold();
@@ -454,6 +560,7 @@ pub(super) fn verify_replacements(engine: &Engine) -> Result<()> {
     save(&doc, "Before")?;
     let all = || Options {
         query: "monday".into(),
+        filters: SearchOptions::default(),
         replacement: "Friday".into(),
         pages: vec![(0, 4), (2, 4)],
         within: None,
@@ -624,6 +731,7 @@ pub(super) fn verify_replacements(engine: &Engine) -> Result<()> {
             Options {
                 pages: vec![(0, 1)],
                 query: "星期一".into(),
+                filters: SearchOptions::default(),
                 replacement: "星期五".into(),
                 within: None,
             },

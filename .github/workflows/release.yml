@@ -1,14 +1,31 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      confirm_tag:
+        description: Re-enter the selected release tag, including v
+        required: true
+        type: string
+      reviewed_sha:
+        description: Full 40-character commit SHA approved for this release
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   linux:
+    if: >-
+      github.repository == 'Potato-ClariST/RDF' &&
+      github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
+      inputs.confirm_tag == github.ref_name && github.ref_name == 'v0.1.0' &&
+      inputs.reviewed_sha == github.sha
     uses: ./.github/workflows/ci.yml
     with:
       packaging: true
@@ -17,25 +34,37 @@ jobs:
     name: Windows x64 portable ZIP
     runs-on: windows-2025
     timeout-minutes: 40
+    env:
+      RDF_REVIEWED_SHA: ${{ inputs.reviewed_sha }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Verify the reviewed checkout
+        shell: pwsh
+        run: |
+          $head = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:RDF_REVIEWED_SHA) { throw 'Wrong release commit' }
       - name: Install and check the pinned Rust toolchain
         run: python scripts/check_toolchain.py --install
       - name: Verify and install PDFium
         run: python scripts/fetch_pdfium.py .rdf-runtime
       - name: Test and package
+        id: bundle
         shell: pwsh
         run: |
           $env:RDF_PDFIUM_DIR = (Resolve-Path .rdf-runtime).Path
           cargo test --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/package-windows.ps1 -Tag $env:GITHUB_REF_NAME
+          $bundle = "dist/RDF-$env:GITHUB_REF_NAME-windows-x64.zip"
+          $hash = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
       - name: Publish GitHub release
         env:
+          RDF_EXPECTED_ZIP_SHA256: ${{ steps.bundle.outputs.sha256 }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash

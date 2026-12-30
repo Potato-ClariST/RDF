@@ -63,7 +63,7 @@ impl Reader {
                 }
                 let point = viewport.clamp(pos);
                 let (page, rect) = if let Some(strip) = strip {
-                    let index = strip.page_at(point.y - canvas.top());
+                    let index = strip.hit((point - canvas.min).to_pos2());
                     (
                         index as i32,
                         strip.page(index).translate(canvas.min.to_vec2()),
@@ -119,10 +119,8 @@ impl Reader {
         if span.anchor.0 != span.end.0 {
             // The worker can load evicted middle pages sequentially.
             self.request(Request::CopySpan(span));
-        } else if let Some(layer) = self.active_text()
-            && let Some(range) = span.on_page(self.page, layer)
-        {
-            self.copy_result(ctx, layer.copied_text(range));
+        } else if let Some(layer) = self.active_text() {
+            self.copy_result(ctx, span.selected_text(self.page, layer));
         }
     }
 

@@ -1,12 +1,22 @@
 use super::*;
 use crate::page_objects::{self, Change, Item, Kind};
+mod image_edit;
 
 #[derive(Default)]
 pub(super) struct ObjectTool {
     selected: Option<Item>,
+    reveal: bool,
     drag: Option<Drag>,
     pending: Option<Item>,
     pub(super) confirm_remove: bool,
+    inspected: Option<image_edit::Inspection>,
+    pub(super) picture: Option<image_edit::Editor>,
+}
+
+impl ObjectTool {
+    pub(super) fn select_image(&mut self, item: Item) {
+        self.selected = Some(item);
+    }
 }
 
 struct Drag {
@@ -80,6 +90,14 @@ impl Reader {
     // Selection follows only the specific transform we just committed.
     // A later unrelated edit or Undo can change object indices.
     pub(super) fn reset_after_edit(&mut self, refresh: pdf::Refresh) {
+        if let pdf::Refresh::Reordered(focus) = refresh {
+            if let Some(org) = self.organizer.as_mut() {
+                org.set_focus(&focus);
+            }
+            self.navigate(focus.active);
+            self.clear_rendering();
+            return;
+        }
         if let pdf::Refresh::Navigate(to) = refresh {
             self.navigate(to);
             self.clear_rendering();
@@ -174,7 +192,93 @@ impl Reader {
         }
     }
 
+    fn cycle_object(&mut self, previous: bool) {
+        let Some(layer) = self.active_text() else {
+            return;
+        };
+        let count = layer.objects.len();
+        if count == 0 || self.object_tool.drag.is_some() || self.busy {
+            return;
+        }
+        let current = self
+            .selected_object()
+            .and_then(|item| layer.objects.iter().position(|&o| o == item));
+        let next = match (current, previous) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(i), false) => (i + 1) % count,
+            (Some(i), true) => (i + count - 1) % count,
+        };
+        let item = layer.objects[next];
+        let kind = if item.kind == Kind::Image {
+            "圖片"
+        } else {
+            "文字"
+        };
+        self.object_tool.selected = Some(item);
+        self.object_tool.reveal = true;
+        self.find.reveal = false;
+        self.error = None;
+        self.status = format!("{kind}   {} / {count}", next + 1);
+        self.reading_focus();
+    }
+
+    // A keyboard selection can be under another item or outside the viewport.
+    // Keep an already visible object still while the user steps through a page.
+    pub(super) fn take_object_reveal(&mut self, page: Rect, viewport: Vec2) -> Option<Vec2> {
+        if !std::mem::take(&mut self.object_tool.reveal) {
+            return None;
+        }
+        let mark = annotation_pixels(page, self.selected_object()?.bounds);
+        let mut offset = self.scroll_offset;
+        for axis in 0..2 {
+            let room = viewport[axis];
+            let start = mark.min[axis];
+            let end = mark.max[axis];
+            if start < offset[axis] + 12. || end > offset[axis] + room - 12. {
+                let lead = ((room - (end - start)) * 0.5).max(16.);
+                offset[axis] = (start - lead).max(0.);
+            }
+        }
+        Some(offset)
+    }
+
+    fn object_navigation(&mut self, ui: &mut Ui, colors: Palette) {
+        let Some(layer) = self.active_text().filter(|text| !text.objects.is_empty()) else {
+            return;
+        };
+        let count = layer.objects.len();
+        let index = self
+            .selected_object()
+            .and_then(|item| layer.objects.iter().position(|&o| o == item));
+        let position = index.map_or_else(
+            || format!("本頁共 {count} 個物件"),
+            |i| format!("本頁物件 {} / {count}", i + 1),
+        );
+        ui.separator();
+        ui.label(position);
+        ui.horizontal(|ui| {
+            for (back, title, name, key) in [
+                (true, "上一個", "上一個物件", "Shift+F2"),
+                (false, "下一個", "下一個物件", "F2"),
+            ] {
+                let response =
+                    ui.add_enabled(!self.busy && self.object_tool.drag.is_none(), button(title));
+                keyboard::named(&response, name, key);
+                if response.on_hover_text(key).clicked() {
+                    self.cycle_object(back);
+                }
+            }
+        });
+        ui.label(RichText::new("F2 往後選取，Shift+F2 往前。").color(colors.muted));
+    }
+
     pub(super) fn object_keys(&mut self, ctx: &Context) -> bool {
+        let previous = keyboard::take(ctx, Key::F2, false, true);
+        if previous || keyboard::take(ctx, Key::F2, false, false) {
+            self.cycle_object(previous);
+            return true;
+        }
         let Some(item) = self.selected_object() else {
             return false;
         };
@@ -188,7 +292,9 @@ impl Reader {
             self.object_tool.confirm_remove = true;
             return true;
         }
-        if item.kind == Kind::Text && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        if item.kind == Kind::Text
+            && self.keyboard.page_or_unfocused(ctx)
+            && keyboard::take(ctx, Key::Enter, false, false)
         {
             self.edit_selected_text(item);
             return true;
@@ -210,7 +316,13 @@ impl Reader {
             };
             let size = self.active_text().unwrap().size * bounds.size();
             ui.label(RichText::new(format!("{label}   {:.0} × {:.0} pt", size.x, size.y)).strong());
+            if item.kind == Kind::Image {
+                self.image_actions(ui, item);
+            }
             ui.horizontal(|ui| {
+                if item.kind == Kind::Image {
+                    self.copy_picture_button(ui);
+                }
                 if item.kind == Kind::Text
                     && ui
                         .add_enabled(!self.busy, button("編輯原文"))
@@ -245,6 +357,7 @@ impl Reader {
             };
             ui.label(RichText::new(hint).color(colors.muted));
         }
+        self.object_navigation(ui, colors);
     }
 
     pub(super) fn remove_dialog(&mut self, ctx: &Context) {
@@ -280,7 +393,13 @@ impl Reader {
         }
     }
 
-    pub(super) fn interact_object(&mut self, ui: &Ui, page: Rect, response: &Response) {
+    pub(super) fn interact_object(
+        &mut self,
+        ui: &Ui,
+        page: Rect,
+        response: &Response,
+        double_click: bool,
+    ) {
         if self.canvas_blocked(ui.ctx()) || !self.editing {
             return;
         }
@@ -332,7 +451,7 @@ impl Reader {
             self.object_tool.selected = item;
             self.error = None;
             self.status.clear();
-            if response.double_clicked()
+            if double_click
                 && let Some(o) = item
                 && o.kind == Kind::Text
             {

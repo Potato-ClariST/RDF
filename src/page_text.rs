@@ -2,6 +2,8 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
+pub(crate) mod search;
+
 pub struct Glyph {
     pub text: char,
     pub bounds: Option<Rect>,
@@ -125,9 +127,17 @@ pub enum TextHighlight {
     Tilted([Pos2; 4]),
 }
 
+/// Visible portion of a top-level image in displayed page coordinates.
+/// Cropped and OCR-backed images can be copied without being movable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picture {
+    pub index: usize,
+    pub bounds: Rect,
+}
+
 pub struct PageText {
     pub links: Vec<crate::pdf::links::Link>,
-    pub has_image: bool,
+    pub pictures: Vec<Picture>,
     pub size: Vec2,
     pub glyphs: Vec<Glyph>,
     // Sorted by glyph index. Corners are the upper pair then the lower pair.
@@ -170,6 +180,22 @@ impl TextSpan {
         self.anchor.0.min(self.end.0)..=self.anchor.0.max(self.end.0)
     }
 
+    pub fn selected_text(self, page: i32, layer: &PageText) -> String {
+        // A keyboard selection can start on a ligature or end on a combining
+        // mark with no individual box. Only trim to drawable glyphs when the
+        // selection has no explicit start or end on this page.
+        if self.anchor.0 == page && self.end.0 == page {
+            layer.copied_text(Selection {
+                anchor: self.anchor.1,
+                end: self.end.1,
+            })
+        } else {
+            self.on_page(page, layer)
+                .map(|range| layer.copied_text(range))
+                .unwrap_or_default()
+        }
+    }
+
     pub fn on_page(self, page: i32, layer: &PageText) -> Option<Selection> {
         let (start, end) = (self.anchor.min(self.end), self.anchor.max(self.end));
         if !(start.0..=end.0).contains(&page) {
@@ -188,39 +214,30 @@ impl TextSpan {
     }
 }
 
-pub(crate) fn matches_in(chars: impl Iterator<Item = char>, query: &str) -> Vec<Selection> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut lower = String::new();
-    let positions: Vec<_> = chars
-        .map(|glyph| {
-            let index = lower.len();
-            lower.extend(glyph.to_lowercase());
-            index
-        })
-        .collect();
-    lower
-        .match_indices(&query)
-        .map(|(start, matched)| Selection {
-            anchor: positions.partition_point(|&offset| offset <= start) - 1,
-            end: positions.partition_point(|&offset| offset < start + matched.len()) - 1,
-        })
-        .collect()
-}
-
 impl PageText {
+    pub fn picture_at(&self, point: Pos2) -> Option<Picture> {
+        self.pictures
+            .iter()
+            .rev()
+            .find(|picture| picture.bounds.contains(point))
+            .copied()
+    }
+
     pub fn image_only(&self) -> bool {
-        self.has_image
+        !self.pictures.is_empty()
             && !self
                 .glyphs
                 .iter()
                 .any(|g| g.bounds.is_some() && !g.text.is_whitespace())
     }
 
+    pub fn find(&self, term: &search::Term) -> Vec<Selection> {
+        term.matches_in(self.glyphs.iter().map(|glyph| glyph.text))
+    }
+
+    #[cfg(test)]
     pub fn matches(&self, query: &str) -> Vec<Selection> {
-        matches_in(self.glyphs.iter().map(|glyph| glyph.text), query)
+        self.find(&search::SearchOptions::default().term(query))
     }
 
     pub fn nearest(&self, point: Pos2, display: Vec2, max_distance: f32) -> Option<usize> {

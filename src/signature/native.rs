@@ -12,7 +12,7 @@ const ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
 struct Store(HCERTSTORE);
 impl Drop for Store {
     fn drop(&mut self) {
-        // SAFETY: owned handle from PFXImportCertStore.
+        // SAFETY: a single owned handle, released after the last use.
         unsafe { CertCloseStore(self.0, 0) };
     }
 }
@@ -25,10 +25,26 @@ impl Drop for Certificate {
     }
 }
 
+mod chain;
+mod message;
+mod timestamp;
+
+pub use chain::{Chain, Policy, Revocation};
+pub use timestamp::Evidence;
+
+#[derive(Debug)]
 pub struct Identity {
     pub name: String,
-    pub chain_ok: bool,
     pub current: bool,
+    pub chain_ok: bool,
+    pub chain: Chain,
+    pub digest: &'static str,
+    pub timestamp: Evidence,
+    pub historical: bool,
+}
+
+fn clean(s: &str) -> String {
+    s.chars().filter(|c|!c.is_control() && !matches!(*c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(120).collect()
 }
 
 impl Certificate {
@@ -37,66 +53,8 @@ impl Certificate {
         unsafe { CertVerifyTimeValidity(null(), (*self.0).pCertInfo) == 0 }
     }
 
-    fn name(&self) -> Result<String> {
-        // SAFETY: ask for the UTF-16 length including NUL, then allocate that much.
-        unsafe {
-            let len = CertGetNameStringW(
-                self.0,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                0,
-                null(),
-                null_mut(),
-                0,
-            );
-            ensure!((2..=32768).contains(&len), "無法讀取憑證名稱");
-            let mut output = vec![0; len as usize];
-            let n = CertGetNameStringW(
-                self.0,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                0,
-                null(),
-                output.as_mut_ptr(),
-                len,
-            );
-            ensure!(n == len, "無法讀取憑證名稱");
-            Ok(String::from_utf16_lossy(&output[..output.len() - 1])
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(120)
-                .collect())
-        }
-    }
-
-    // This is only local chain building, not a revocation or timestamp check.
-    fn chain_ok(&self) -> bool {
-        let params = CERT_CHAIN_PARA {
-            cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
-            ..Default::default()
-        };
-        let mut chain = null_mut();
-        let flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
-            | CERT_CHAIN_DISABLE_AIA
-            | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
-        // SAFETY: the context and its source store remain live for the call.
-        unsafe {
-            if CertGetCertificateChain(
-                null_mut(),
-                self.0,
-                null(),
-                (*self.0).hCertStore,
-                &params,
-                flags,
-                null(),
-                &mut chain,
-            ) == 0
-                || chain.is_null()
-            {
-                return false;
-            }
-            let ok = (*chain).TrustStatus.dwErrorStatus == 0;
-            CertFreeCertificateChain(chain);
-            ok
-        }
+    fn name(&self) -> String {
+        chain::display_name(self.0, 0)
     }
 }
 
@@ -206,7 +164,8 @@ pub fn sign(parts: [&[u8]; 2], pfx: &mut [u8], password: &str) -> Result<Vec<u8>
     Ok(output)
 }
 
-pub fn verify(parts: [&[u8]; 2], cms: &[u8]) -> Result<Identity> {
+pub fn verify(parts: [&[u8]; 2], cms: &[u8], policy: &Policy) -> Result<Identity> {
+    let message = message::Details::read(cms)?;
     let params = CRYPT_VERIFY_MESSAGE_PARA {
         cbSize: size_of::<CRYPT_VERIFY_MESSAGE_PARA>() as u32,
         dwMsgAndCertEncodingType: ENCODING,
@@ -214,7 +173,6 @@ pub fn verify(parts: [&[u8]; 2], cms: &[u8]) -> Result<Identity> {
     };
     let slices = Parts::new(parts)?;
     let mut signer = null_mut();
-    let len = cms.len().try_into()?;
     // SAFETY: the two source ranges and CMS blob are kept alive. On success
     // Crypt32 transfers a certificate reference to the caller.
     let ok = unsafe {
@@ -222,21 +180,60 @@ pub fn verify(parts: [&[u8]; 2], cms: &[u8]) -> Result<Identity> {
             &params,
             0,
             cms.as_ptr(),
-            len,
+            cms.len().try_into()?,
             2,
             slices.data.as_ptr(),
             slices.sizes.as_ptr(),
             &mut signer,
         )
     };
-    ensure!(
-        ok != 0 && !signer.is_null(),
-        "簽章驗證失敗，內容已變更或簽章無效"
-    );
+    if ok == 0 || signer.is_null() {
+        use windows_sys::Win32::Foundation::{CRYPT_E_UNKNOWN_ALGO, NTE_BAD_ALGID};
+        let code = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or_default();
+        if matches!(code, CRYPT_E_UNKNOWN_ALGO | NTE_BAD_ALGID) {
+            anyhow::bail!("Windows 不支援此簽章演算法");
+        }
+        anyhow::bail!("簽章無效或已簽署的內容被修改");
+    }
     let signer = Certificate(signer);
+    let store = Store::from_message(cms)?;
+    let timestamp = timestamp::inspect(&message, &store, policy);
+    let reference = timestamp.trusted_time();
+    let chain = policy.inspect(&signer, &store, reference, false);
     Ok(Identity {
-        name: signer.name()?,
+        name: signer.name(),
         current: signer.current(),
-        chain_ok: signer.chain_ok(),
+        chain_ok: chain.trusted() && message.digest.strong(),
+        chain,
+        digest: message.digest.label(),
+        historical: reference.is_some(),
+        timestamp,
     })
+}
+
+impl Store {
+    fn from_message(bytes: &[u8]) -> Result<Self> {
+        // SAFETY: the buffer stays alive for the call. The resulting in-memory
+        // store is a source of certificate and CRL evidence, never trust anchors.
+        let store = unsafe {
+            CryptGetMessageCertificates(ENCODING, 0, 0, bytes.as_ptr(), bytes.len().try_into()?)
+        };
+        ensure!(!store.is_null(), "無法讀取簽章附帶的憑證");
+        Ok(Self(store))
+    }
+}
+
+pub fn document_stamp(parts: [&[u8]; 2], token: &[u8], policy: &Policy) -> Result<Identity> {
+    let size = parts[0]
+        .len()
+        .checked_add(parts[1].len())
+        .context("時間戳涵蓋範圍過大")?;
+    ensure!(
+        size <= 128 * 1024 * 1024,
+        "獨立文件時間戳僅支援 128 MiB 以內的文件"
+    );
+    // CryptVerifyTimeStampSignature expects one contiguous array.
+    timestamp::document(token, &parts.concat(), policy)
 }

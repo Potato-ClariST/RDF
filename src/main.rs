@@ -6,7 +6,10 @@ mod appearance;
 mod bookmarks;
 mod fonts;
 mod form_design;
+#[cfg(windows)]
+mod guard;
 mod job;
+mod marks;
 #[cfg(any(windows, test))]
 mod ocr;
 mod page_objects;

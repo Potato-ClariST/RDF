@@ -1,11 +1,13 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$TestFolder,
-    [ValidateSet("English", "TraditionalChinese", "Mixed", "Orders", "Skew")][string]$Language = "English"
+    [ValidateSet("English", "TraditionalChinese", "Mixed", "Orders", "Skew")][string]$Language = "English",
+    [switch]$Screenshots
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+if ($Screenshots) { . "$PSScriptRoot/verify_window.ps1" }
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 $root = (Resolve-Path -LiteralPath $TestFolder).Path
 $doc = Join-Path $root "$Language-saved.pdf"
@@ -35,6 +37,12 @@ try {
     # AccessKit initializes after the native window has a first frame.
     Start-Sleep -Milliseconds 500
     $proc.Refresh()
+    $window = $proc.MainWindowHandle
+    function Save-RdfOcrFrame([string]$Stage) {
+        if (!$Screenshots) { return }
+        Start-Sleep -Milliseconds 380
+        Save-RdfWindowFrame $proc $window (Join-Path $root "$Language-$Stage.png")
+    }
     function Wait-RdfElement ([string]$Name) {
         $deadline = [DateTime]::UtcNow.AddSeconds(16)
         do {
@@ -67,11 +75,14 @@ try {
     # Windows Runtime apartment on the PDF worker.
     Invoke-RdfControl '辨識本頁文字 (OCR)'
     $null = Wait-RdfElement '開始辨識'
+    Save-RdfOcrFrame 'choose'
     Invoke-RdfControl '取消'
     Invoke-RdfControl '辨識本頁文字 (OCR)'
     if ($Language -eq 'TraditionalChinese') { Invoke-RdfControl '繁體中文' } else { Invoke-RdfControl '英文' }
+    Save-RdfOcrFrame 'language'
     Invoke-RdfControl '開始辨識'
     Write-Output (Wait-RdfElement '已辨識 1 頁*').Current.Name
+    Save-RdfOcrFrame 'recognized'
     if ($Language -in @('Mixed', 'Orders', 'Skew')) {
         # Undo must restore the scan prompt. Redo must make the page searchable
         # again. Once the second scan is selected, run the other engine over
@@ -79,18 +90,23 @@ try {
         Invoke-RdfControl '編輯'
         Invoke-RdfControl '復原'
         $null = Wait-RdfElement '辨識本頁文字 (OCR)'
+        Save-RdfOcrFrame 'undo'
         Invoke-RdfControl '重做'
         $null = Wait-RdfElement '復原'
+        Save-RdfOcrFrame 'redo'
         Invoke-RdfControl '下一頁'
         Invoke-RdfControl '辨識本頁文字 (OCR)'
         Invoke-RdfControl '繁體中文'
         Invoke-RdfControl '全部'
+        Save-RdfOcrFrame 'all'
         Invoke-RdfControl '開始辨識'
         $skip = if ($Language -eq 'Mixed') { 3 } else { 1 }
         Write-Output (Wait-RdfElement "已辨識 1 頁，略過 $skip 頁*").Current.Name
+        Save-RdfOcrFrame 'processed'
     }
     Invoke-RdfControl '儲存'
     Write-Output (Wait-RdfElement '已儲存*').Current.Name
+    Save-RdfOcrFrame 'saved'
     if ((Get-FileHash -LiteralPath $doc).Hash -eq $before) { throw "Scan was not saved" }
     $null = $proc.CloseMainWindow()
     if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) { throw "Could not close the test window" }

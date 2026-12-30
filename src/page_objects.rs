@@ -65,17 +65,19 @@ fn close(a: Rect, b: Rect) -> bool {
     (a.min - b.min).abs().max((a.max - b.max).abs()).max_elem() <= 0.0004
 }
 
-impl Edit {
-    pub fn apply(self, page: &mut PdfPage<'_>) -> Result<()> {
-        let item = self.item;
-        let mut object = page.objects().get(item.index)?;
-        let original = object.bounds()?.to_rect();
-        let bounds = viewport_bounds(page, original)?;
+impl Item {
+    pub(crate) fn check(
+        self,
+        page: &PdfPage<'_>,
+        is_visual_mark: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let object = page.objects().get(self.index)?;
+        let bounds = viewport_bounds(page, object.bounds()?.to_rect())?;
         ensure!(
-            kind_of(&object, bounds) == Some(item.kind) && close(item.bounds, bounds),
+            kind_of(&object, bounds) == Some(self.kind) && close(self.bounds, bounds),
             "物件已變更或無法編輯，請重新選取"
         );
-        if item.kind == Kind::Image {
+        if self.kind == Kind::Image {
             // Do not separate a scanned page from its searchable OCR text.
             for other in page.objects().iter() {
                 if other
@@ -83,10 +85,30 @@ impl Edit {
                     .is_some_and(|t| t.render_mode() == PdfPageTextRenderMode::Invisible)
                     && bounds.intersects(viewport_bounds(page, other.bounds()?.to_rect())?)
                 {
-                    anyhow::bail!("此圖片下有隱藏文字層，為保留文字位置，無法單獨編輯圖片");
+                    // The PDF worker rechecks the specific tagged image in
+                    // the current revision. Unmarked scans stay locked.
+                    ensure!(
+                        is_visual_mark(),
+                        "此圖片下有隱藏文字層，為保留文字位置，無法單獨編輯圖片"
+                    );
+                    break;
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl Edit {
+    pub fn apply(
+        self,
+        page: &mut PdfPage<'_>,
+        is_visual_mark: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let item = self.item;
+        item.check(page, is_visual_mark)?;
+        let mut object = page.objects().get(item.index)?;
+        let original = object.bounds()?.to_rect();
         match self.change {
             Change::Transform(target) => {
                 ensure!(inside(target), "請將物件保留在頁面內");
